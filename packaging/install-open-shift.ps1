@@ -182,7 +182,7 @@ if ($runtimeIsPython) {
 } else {
     & $runtimePath validate-patch-target --data-win (Join-Path $SteamGameDir "data.win") --manifest (Join-Path $installRoot "game-patch\manifest.json")
 }
-if ($LASTEXITCODE -ne 0) { throw "Steam data.win did not match a supported original hash" }
+if ($LASTEXITCODE -ne 0) { throw "The game data is missing required resources or already contains Open Shift" }
 
 $patchRecord = Join-Path $installRoot "backups\install.json"
 $linkManifest = Join-Path $copyRoot "open-shift-links.json"

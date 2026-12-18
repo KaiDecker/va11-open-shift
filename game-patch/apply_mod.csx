@@ -1,13 +1,11 @@
 using System;
 using System.IO;
 using System.Linq;
-using System.Security.Cryptography;
 using UndertaleModLib.Models;
 using UndertaleModLib.Util;
 
 EnsureDataLoaded();
 
-const string ExpectedSha256 = "f14c4443838179f633f362c6fa20ca849d479c555eb315a507b4165ffa940991";
 string[] requiredResources = new[]
 {
     "extrachapters",
@@ -96,12 +94,6 @@ for (int slot = 1; slot <= 24; slot++)
         $"gml_Object_save{slot}_Mouse_4"
     }).ToArray();
 }
-
-string inputHash;
-using (FileStream stream = File.OpenRead(FilePath))
-    inputHash = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
-if (inputHash != ExpectedSha256)
-    throw new Exception("Unsupported data.win baseline. Refusing to patch: " + inputHash);
 
 foreach (string name in requiredResources)
 {

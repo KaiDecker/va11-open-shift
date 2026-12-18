@@ -61,14 +61,12 @@ class PatchContractTests(unittest.TestCase):
                 inventory(digest="abc", names=("extrachapters", "sprite_dana")),
             )
 
-    def test_wrong_hash_missing_resource_and_collision_fail_closed(self) -> None:
+    def test_different_digest_is_allowed_but_missing_resources_and_collisions_fail(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             manifest = load_patch_manifest(self.write_manifest(temp_dir))
-            with self.assertRaisesRegex(PatchContractError, "supported original"):
-                validate_patch_target(
-                    manifest,
-                    inventory(digest="wrong", names=("extrachapters", "sprite_dana")),
-                )
+            validate_patch_target(
+                manifest, inventory(digest="different", names=("extrachapters", "sprite_dana"))
+            )
             with self.assertRaisesRegex(PatchContractError, "missing"):
                 validate_patch_target(
                     manifest, inventory(digest="abc", names=("extrachapters",))

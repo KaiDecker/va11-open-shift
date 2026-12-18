@@ -1,7 +1,7 @@
 """Small, self-contained binary deltas for GameMaker ``data.win`` files.
 
 The player package cannot include UTMT or a second copy of ``data.win``. A
-delta stores content-defined spans: spans identical to the verified original
+delta stores content-defined spans: spans identical to the build input
 are references into that file; changed spans are zlib-compressed in the
 delta. Content-defined boundaries survive inserted or removed bytes before an
 unchanged region.
@@ -23,9 +23,12 @@ class DataDeltaError(ValueError):
     """Raised when a delta is invalid, unsafe, or inefficient."""
 
 
-_MAGIC = b"OSDELTA2"
-_VERSION = 2
-_HEADER = struct.Struct("<8sIQQ32s32sI")
+_MAGIC = b"OSDELTA3"
+_VERSION = 3
+_HEADER = struct.Struct("<8sIQQI")
+_LEGACY_HEADER = struct.Struct("<8sIQQ32s32sI")
+_CHUNK = struct.Struct("<4sI")
+_CHUNK_COUNT = struct.Struct("<I")
 # opcode, source offset, uncompressed output size, payload size. A COPY
 # record has no payload; a DATA record contains zlib bytes or a literal.
 _RECORD = struct.Struct("<B7xQQQ")
@@ -57,6 +60,14 @@ def _parse(path: Path) -> bytes:
     except (GameDataError, ValueError) as exc:
         raise DataDeltaError(f"{path} was not a valid FORM data.win: {exc}") from exc
     return raw
+
+
+def _layout(data: bytes | bytearray) -> bytes:
+    """Record chunk boundaries, never a fingerprint of the player's file."""
+    chunks = _read_chunks(data)
+    return _CHUNK_COUNT.pack(len(chunks)) + b"".join(
+        _CHUNK.pack(chunk.name.encode("ascii"), chunk.size) for chunk in chunks
+    )
 
 
 def _content_spans(data: bytes) -> list[tuple[int, int]]:
@@ -105,6 +116,8 @@ def create_delta(
     output_path = Path(output).expanduser().resolve()
     if not original_path.is_file() or not patched_path.is_file():
         raise DataDeltaError("original and patched data.win files must exist")
+    if output_path in (original_path, patched_path):
+        raise DataDeltaError("delta output must be separate from the input files")
     original = _parse(original_path)
     patched = _parse(patched_path)
     original_spans = _content_spans(original)
@@ -137,7 +150,8 @@ def create_delta(
 
     if not records or len(records) > _MAX_CHUNKS:
         raise DataDeltaError("data.win content table was invalid or too large")
-    estimated = _HEADER.size + sum(_RECORD.size + len(data) for _, _, _, data in records)
+    layout = _layout(original) + _layout(patched)
+    estimated = _HEADER.size + len(layout) + sum(_RECORD.size + len(data) for _, _, _, data in records)
     ratio = estimated / max(1, len(patched))
     if ratio >= max_ratio:
         raise DataDeltaError(
@@ -148,7 +162,8 @@ def create_delta(
     original_hash = _sha256(original_path)
     patched_hash = _sha256(patched_path)
     with output_path.open("wb") as handle:
-        handle.write(_HEADER.pack(_MAGIC, _VERSION, len(original), len(patched), original_hash, patched_hash, len(records)))
+        handle.write(_HEADER.pack(_MAGIC, _VERSION, len(original), len(patched), len(records)))
+        handle.write(layout)
         for encoding, source_offset, size, data in records:
             handle.write(_RECORD.pack(encoding, source_offset, size, len(data)))
             handle.write(data)
@@ -178,17 +193,37 @@ def apply_delta(
     destination_path = Path(destination).expanduser().resolve()
     if not original_path.is_file() or not delta_path.is_file():
         raise DataDeltaError("original data.win and delta file must exist")
+    if original_path == destination_path or delta_path == destination_path:
+        raise DataDeltaError("delta output must be separate from the input files")
     original = _parse(original_path)
-    source_hash = _sha256(original_path)
     with delta_path.open("rb") as handle:
-        header = handle.read(_HEADER.size)
-        if len(header) != _HEADER.size:
+        legacy = handle.read(8) == b"OSDELTA2"
+        handle.seek(0)
+        fmt = _LEGACY_HEADER if legacy else _HEADER
+        header = handle.read(fmt.size)
+        if len(header) != fmt.size:
             raise DataDeltaError("delta header was truncated")
-        magic, version, original_size, patched_size, expected_original, expected_patched, count = _HEADER.unpack(header)
-        if magic != _MAGIC or version != _VERSION:
-            raise DataDeltaError("delta format was unsupported")
-        if original_size != len(original) or expected_original != source_hash:
-            raise DataDeltaError("original data.win did not match the delta baseline")
+        expected_layout = None
+        if legacy:
+            magic, version, original_size, patched_size, _, _, count = fmt.unpack(header)
+            if version != 2:
+                raise DataDeltaError("delta format was unsupported")
+        else:
+            magic, version, original_size, patched_size, count = fmt.unpack(header)
+            if magic != _MAGIC or version != _VERSION:
+                raise DataDeltaError("delta format was unsupported")
+            source_layout = _layout(original)
+            if handle.read(len(source_layout)) != source_layout:
+                raise DataDeltaError("data.win chunk layout differs from the patch baseline")
+            raw_count = handle.read(_CHUNK_COUNT.size)
+            if len(raw_count) != _CHUNK_COUNT.size:
+                raise DataDeltaError("delta layout was truncated")
+            chunk_count = _CHUNK_COUNT.unpack(raw_count)[0]
+            if not 1 <= chunk_count <= _MAX_CHUNKS:
+                raise DataDeltaError("delta layout count was invalid")
+            expected_layout = raw_count + handle.read(chunk_count * _CHUNK.size)
+        if original_size != len(original):
+            raise DataDeltaError("data.win size differs from the patch baseline")
         if count < 1 or count > _MAX_CHUNKS:
             raise DataDeltaError("delta content count was invalid")
         output = bytearray()
@@ -221,8 +256,14 @@ def apply_delta(
             output.extend(payload)
         if handle.read(1):
             raise DataDeltaError("delta contained trailing bytes")
-    if len(output) != patched_size or hashlib.sha256(output).digest() != expected_patched:
-        raise DataDeltaError("delta reconstructed data.win with an unexpected SHA256")
+    if len(output) != patched_size:
+        raise DataDeltaError("delta reconstructed an unexpected data.win size")
+    try:
+        output_layout = _layout(output)
+    except GameDataError as exc:
+        raise DataDeltaError("reconstructed data.win was malformed") from exc
+    if expected_layout is not None and output_layout != expected_layout:
+        raise DataDeltaError("reconstructed data.win chunk layout was invalid")
     destination_path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{destination_path.name}.", suffix=".tmp", dir=destination_path.parent)
     os.close(descriptor)
@@ -235,8 +276,8 @@ def apply_delta(
         raise
     return {
         "status": "applied",
-        "original_sha256": source_hash.hex(),
-        "patched_sha256": expected_patched.hex(),
+        "original_sha256": hashlib.sha256(original).hexdigest(),
+        "patched_sha256": hashlib.sha256(output).hexdigest(),
         "destination": str(destination_path),
         "file_size": len(output),
     }

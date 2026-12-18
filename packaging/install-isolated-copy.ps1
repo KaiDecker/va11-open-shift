@@ -127,7 +127,7 @@ New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 try {
     $patched = Join-Path $buildDir "patched.data.win"
     Invoke-OpenShift @("apply-data-delta", "--original-data-win", $original, "--delta", $dataDeltaPath, "--output", $patched)
-    # The delta application already verifies both input and output hashes.
+    # The delta checks the input layout and reconstructed FORM container.
     # Player packages intentionally omit the development GML tree; the full
     # source-tree verification remains a build-time check.
     # Do not replace an instance until the new patch has compiled and verified.

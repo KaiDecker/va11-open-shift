@@ -36,6 +36,12 @@ DeepSeek 只提出受限的行动、世界事件或对白草稿。规则层验�
 
 ### 玩家实例
 
+便携包的 `Start.cmd` 启动 `runtime/open-shift.pyz`。程序先定位本机 Steam 游戏，检查必要资源，在
+`%LOCALAPPDATA%\OpenShift-Portable-版本号` 下临时构建独立副本并检查新增资源。通过后才更新
+`instance.json`。下次启动按来源路径、文件大小和修改时间复用副本。它不依赖安装器、WebView2 或目录链接。
+`Check.cmd` 用临时数据库和独立的运行时文件测试服务与第一天准备，不启动游戏。
+正常启动时，GameMaker 仍通过本机 HTTP 访问 Python 服务，获取点单、结算结果和存档配对信息。
+
 安装器为每个版本创建独立的实例根目录。实例包含补丁后的 `data.win`、可写的选项文件和
 `open-shift-links.json`；原版 EXE、DLL 及 `answer`、`config`、`scripts`、`sounds` 等只读资源
 通过 Windows 文件链接从 Steam 目录读取。链接创建失败时安装会停止，不会把完整 Steam 目录复制
@@ -43,8 +49,20 @@ DeepSeek 只提出受限的行动、世界事件或对白草稿。规则层验�
 并拒绝以任何方式删除 Steam 原版目录。
 
 玩家发行包不携带 UTMT、原版 `data.win` 或完整 patched `data.win`。开发构建阶段由 UTMT
-生成 patched 文件并产出 `patch/data-win.delta`；安装器调用本地 Python bridge 应用该 delta，
-先校验正版文件 SHA-256，再校验重建文件 SHA-256，随后才写入隔离实例。
+生成独立文件，再构建 `data-win.delta`。OSDELTA3 记录输入和输出 FORM 的区块顺序、名称和长度。
+重建时检查这些信息、复制范围和解压长度，不要求原版匹配固定 SHA-256。布局匹配仍不能保证
+所有版本的脚本行为一致。文件摘要可以用于诊断，原生存档配对和卸载保护仍保留各自的完整性检查。
+
+开发者先在本机用 UTMT 生成隔离的补丁文件，然后在仓库根目录运行以下 PowerShell 命令。
+示例中的两个 `.win` 仅留在本地。省略 `--runtime` 生成轻量包，离线包使用
+[Python 3.13.12 的 Windows embeddable package (64-bit)](https://www.python.org/downloads/release/python-31312/)。
+
+```powershell
+$env:PYTHONPATH = "src"
+python -m open_shift build-data-delta --original-data-win work/original.data.win --patched-data-win work/patched.data.win --output work/data-win.delta
+python packaging/build-portable.py --version 0.24.0-portable1 --delta work/data-win.delta --output work/out
+python packaging/build-portable.py --version 0.24.0-portable1 --delta work/data-win.delta --output work/out --runtime work/python-3.13.12-embed-amd64.zip
+```
 
 ### 角色记忆
 

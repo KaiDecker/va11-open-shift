@@ -88,14 +88,8 @@ def load_patch_manifest(path: str | Path) -> PatchManifest:
 def validate_patch_target(
     manifest: PatchManifest, inventory: GameDataInventory
 ) -> None:
-    matching = [
-        baseline
-        for baseline in manifest.supported_originals
-        if baseline.get("data_win_sha256") == inventory.sha256
-        and baseline.get("data_win_size") == inventory.file_size
-    ]
-    if not matching:
-        raise PatchContractError("data.win was not a supported original baseline")
+    # Required resources identify the game. The delta reader separately
+    # checks the byte ranges it needs before reconstructing a copy.
     available = set(inventory.resource_names)
     missing = sorted(set(manifest.required_resources) - available)
     if missing:

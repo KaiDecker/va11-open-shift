@@ -1,5 +1,9 @@
 # OPEN SHIFT 安装与启动
 
+如果解压后有 `Start.cmd`，请直接双击它，详见[便携包快速开始](PORTABLE.txt)。以下步骤适用于带 `OpenShiftSetup.exe` 的安装器版本。
+
+## 安装器版本
+
 发布包不包含 VA-11 HALL-A 的可执行文件、`data.win`、原版资源、存档或 API Key。
 用户需要拥有正版 Steam Windows 版游戏。开发构建阶段使用 UTMT 生成
 `patch/data-win.delta`；玩家发行包不包含 UTMT，安装时只应用该增量补丁，Steam

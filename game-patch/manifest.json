@@ -4,10 +4,7 @@
   "supported_originals": [
     {
       "platform": "steam-windows",
-      "data_win_size": 221895676,
-      "data_win_sha256": "f14c4443838179f633f362c6fa20ca849d479c555eb315a507b4165ffa940991",
-      "executable_name": "VA-11 Hall A.exe",
-      "executable_sha256": "03253f7dca72a9155e83914806d01b66125ae811538b405c9101327ac038eda6"
+      "executable_name": "VA-11 Hall A.exe"
     }
   ],
   "required_resources": [

@@ -5,8 +5,9 @@
 
 ## 安全边界
 
-补丁只支持 `manifest.json` 中记录的 Steam Windows 原版哈希。哈希或注入点不匹配时必须
-停止构建。构建过程先复制原版到临时目录，完成验证后才允许写入用户明确指定的隔离副本；
+构建前检查 Steam Windows 版必需资源和注入点，已打过补丁或缺失目标时停止。
+玩家端按 GameMaker 区块布局判断能否使用增量补丁，文件哈希不同仍可尝试。
+构建过程先复制原版到临时目录，完成验证后才允许写入用户明确指定的隔离副本；
 Steam 原版目录始终保持只读。
 
 `apply_mod.csx` 是 UTMT 0.9.1.2 的补丁入口。它增加 Extra Chapters 的 OPEN SHIFT 入口，
@@ -37,6 +38,4 @@ bridge 和 GameMaker 客户端的问题。
 ## 工具链
 
 - UndertaleModTool / UTMT CLI 0.9.1.2；
-- Steam Windows 原版 `data.win` SHA-256：
-  `f14c4443838179f633f362c6fa20ca849d479c555eb315a507b4165ffa940991`；
 - 所有构建和安装都必须使用隔离副本，不能修改 Steam 原版。

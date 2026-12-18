@@ -10,8 +10,6 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 
-ORIGINAL_DATA_SHA256 = "f14c4443838179f633f362c6fa20ca849d479c555eb315a507b4165ffa940991"
-ORIGINAL_DATA_SIZE = 221_895_676
 _CHUNK_NAME = re.compile(rb"^[A-Z0-9 ]{4}$")
 _RESOURCE_NAME = re.compile(rb"^[A-Za-z_][A-Za-z0-9_./-]{1,95}$")
 
@@ -89,15 +87,19 @@ def inspect_game_data(path: str | Path) -> GameDataInventory:
     data = resolved.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     chunks = _read_chunks(data)
+    names = _extract_names(data, chunks)
+    # An inventory hint only. Exact resource requirements belong to the manifest.
     return GameDataInventory(
         path=str(resolved),
         file_size=len(data),
         sha256=digest,
         supported_original=(
-            len(data) == ORIGINAL_DATA_SIZE and digest == ORIGINAL_DATA_SHA256
+            {"GEN8", "STRG", "CODE", "OBJT", "ROOM"}.issubset(c.name for c in chunks)
+            and "gml_Object_extrachapters_Create_0" in names
+            and "ag_bridge_controller" not in names
         ),
         chunks=chunks,
-        resource_names=_extract_names(data, chunks),
+        resource_names=names,
     )
 
 
