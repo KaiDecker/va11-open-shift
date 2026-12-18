@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from . import local_dialogue
 from .bridge import (
     BridgeError,
     OrderResolution,
@@ -1644,105 +1645,9 @@ class WorldSceneService:
         return clauses.get(str(event.get("event_type", "")), event_topic[:48])
 
     @staticmethod
-    def _local_flavor(order: DrinkOrder) -> str:
-        return {
-            "sweet": "甜的", "bitter": "苦的", "sour": "酸的",
-            "spicy": "辣的", "bubbly": "带气泡的",
-        }.get(order.preference_tags[0], "清爽的")
-
-    @classmethod
-    def _local_order(cls, order: DrinkOrder) -> DrinkOrder:
-        """Only grade the taste and alcohol requirement the customer states."""
-        taste = cls._local_flavor(order)
-        request = {
-            "alma": f"Jill，来杯{taste}。",
-            "sei": f"能给我调杯{taste}吗？",
-            "dorothy": f"今晚想换个口味。来杯{taste}吧！",
-            "stella": f"麻烦你，来一杯{taste}。",
-            "dana": f"给我来杯{taste}，Jill。",
-        }[order.customer_id]
-        alcohol = {
-            AlcoholRequirement.REQUIRED: "要有酒精。",
-            AlcoholRequirement.FORBIDDEN: "别加酒精。",
-            AlcoholRequirement.ANY: "酒精随你。",
-        }[order.alcohol_requirement]
-        return replace(order, display_text=request + alcohol, preference_tags=order.preference_tags[:1])
-
-    @staticmethod
-    def _local_arrival_scene(
-        order: DrinkOrder, *, scene_id: str | None = None
-    ) -> ScenePackage:
-        reply = {
-            "alma": "今天不用我猜了？好。",
-            "sei": "没问题。坐吧。",
-            "dorothy": "好，给你挑一杯。",
-            "stella": "好的，稍等。",
-            "dana": "行。老板也得排队。",
-        }[order.customer_id]
-        return ScenePackage(
-            scene_id or f"local_order_{order.order_id}",
-            (
-                SceneLine("local_order_1", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral", order.display_text),
-                SceneLine("local_order_2", "jill", None, "neutral", reply),
-            ),
-            order=order,
-        )
-
-    @classmethod
-    def _wrong_drink_line(cls, order: DrinkOrder, result: ServiceResult) -> str:
-        if result.beverage_id == "failed":
-            return "Jill，这杯喝起来有点怪。配方弄混了吗？"
-        if order.alcohol_requirement is AlcoholRequirement.REQUIRED and not result.alcoholic:
-            return "这杯没加酒精吧？我想喝的是带酒精的。"
-        if order.alcohol_requirement is AlcoholRequirement.FORBIDDEN and result.alcoholic:
-            return "这杯有酒精？我今天不能喝酒。"
-        return f"咦？我刚才要的是{cls._local_flavor(order)}呀。"
-
-    @classmethod
-    def _local_reaction_scene(
-        cls, order: DrinkOrder, result: ServiceResult, service_event_id: int, *, scene_id: str | None = None
-    ) -> ScenePackage:
-        customer = order.customer_id
-        if result.category is ServiceCategory.WRONG:
-            opening = cls._wrong_drink_line(order, result)
-            reply = "抱歉，这杯不收钱。"
-            goodbye = "我先走了。下次再来吧。"
-        else:
-            opening = {
-                ServiceCategory.EXACT: f"{result.beverage_name}！正想喝这个。",
-                ServiceCategory.ACCEPTABLE: f"嗯，{result.beverage_name}。这个味道就对了。",
-                ServiceCategory.SPECIAL: f"这么大一杯{result.beverage_name}？够我慢慢喝了。",
-            }[result.category]
-            reply, goodbye = {
-                "alma": ("我还记得你的口味。", "我先走了，回头见，Jill。"),
-                "sei": ("慢点喝。", "我先走了，谢谢你留的位子。"),
-                "dorothy": ("这回选对了。", "我先走了。下回再给我个惊喜！"),
-                "stella": ("合口味就好。", "我先走了。晚安，Jill。"),
-                "dana": ("记你账上？", "我先走了。钱在杯子底下。"),
-            }[customer]
-        portrait = SPEAKER_PORTRAITS[customer]
-        return ScenePackage(
-            scene_id or f"local_order_result_{service_event_id}",
-            (
-                SceneLine("local_result_1", customer, portrait, "neutral", opening),
-                SceneLine("local_result_2", "jill", None, "neutral", reply),
-                SceneLine("local_result_3", customer, portrait, "neutral", goodbye),
-            ),
-        )
-
-    @staticmethod
     def _local_pre_opening_scene(day_index: int) -> ScenePackage:
-        scene = ScenePackage(
-            f"pre_opening_day_{day_index}_local",
-            (
-                SceneLine("preopen_local_1", "dana", SPEAKER_PORTRAITS["dana"], "neutral", "今天也开门吗？"),
-                SceneLine("preopen_local_2", "jill", None, "neutral", "开，先把吧台准备好。"),
-                SceneLine("preopen_local_3", "dana", SPEAKER_PORTRAITS["dana"], "neutral", "希望今天能喝到合口味的。"),
-                SceneLine("preopen_local_4", "jill", None, "neutral", "那就等客人来点单。"),
-            ),
-        )
         return WorldSceneService._validate_dialogue_scene_flow(
-            scene, scene_type="pre_opening"
+            local_dialogue.opening(day_index), scene_type="pre_opening"
         )
 
     def _generated_pre_opening_scene(
@@ -2136,10 +2041,7 @@ class WorldSceneService:
         if self.experience_mode == "local":
             event_id = int(event["event_id"])
             customer = self._customer(self._participants(event))
-            return self._local_arrival_scene(
-                self._local_order(order or order_for_customer(customer, event_id)),
-                scene_id=scene_id,
-            )
+            return local_dialogue.arrival(order or order_for_customer(customer, event_id), scene_id)
         provider = engine.provider if engine is not None else None
         generator = getattr(provider, "generate_dialogue_line", None)
         player_generator = getattr(provider, "generate_player_dialogue_line", None)
@@ -2317,7 +2219,7 @@ class WorldSceneService:
         opening = {
             ServiceCategory.EXACT: f"这杯{result.beverage_name}正合适。",
             ServiceCategory.ACCEPTABLE: f"{result.beverage_name}？和我点的不一样，不过可以试试。",
-            ServiceCategory.WRONG: WorldSceneService._wrong_drink_line(order, result),
+            ServiceCategory.WRONG: local_dialogue.wrong_drink_line(order, result),
             ServiceCategory.SPECIAL: f"加大杯的{result.beverage_name}？今天这么大方？",
         }[result.category]
         jill_prefix = {
@@ -2455,12 +2357,7 @@ class WorldSceneService:
         unresolved_question: str | None = None,
     ) -> ScenePackage:
         if self.experience_mode == "local":
-            return self._local_reaction_scene(
-                self._local_order(order),
-                result,
-                service_event_id,
-                scene_id=scene_id,
-            )
+            return local_dialogue.reaction(order, result, service_event_id, scene_id)
         provider = engine.provider if engine is not None else None
         generator = getattr(provider, "generate_dialogue_line", None)
         player_generator = getattr(provider, "generate_player_dialogue_line", None)
@@ -3882,7 +3779,7 @@ class WorldSceneService:
         scene_id: str, topic: str,
     ) -> ScenePackage:
         if self.experience_mode == "local":
-            return self._local_reaction_scene(order, result, event_id, scene_id=scene_id)
+            return local_dialogue.reaction(order, result, event_id, scene_id)
         return self._fallback_reaction(order, result, event_id, scene_id=scene_id, event_topic=topic)
 
     def _resolve_daily_story_order(

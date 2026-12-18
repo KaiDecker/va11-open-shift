@@ -1,0 +1,188 @@
+"""Offline shift dialogue. Scene IDs select the same exchange on replay."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+
+from .bridge import SPEAKER_PORTRAITS, SceneLine, ScenePackage
+from .drinks import AlcoholRequirement, DrinkOrder, ServiceCategory, ServiceResult
+from .store import story_day_for_scene
+
+
+@dataclass(frozen=True, slots=True)
+class Exchange:
+    aside: str
+    reply: str
+    follow_up: str
+    goodbye: str
+
+
+# Keep each short conversation together. Never ask for an ingredient or a
+# preparation method that the local rules won't grade.
+_EXCHANGES = {
+    "alma": (
+        Exchange("Jill，我刚把工作群静音了。", "你撑得过一杯吗？",
+                 "一次都没看。不错嘛。", "我先走了。趁我还没想起密码。"),
+        Exchange("我今天修好了三台电脑。", "猜猜我这台收银机怎么了。",
+                 "别紧张，收银机好着呢。", "我先走了，你差点就要付我加班费了。"),
+        Exchange("借我支笔。", "你终于决定用纸记密码了？",
+                 "原来你在画我。", "我先走了。画像抵酒钱的事，下次再谈。"),
+        Exchange("这儿的网还能用吗？", "能。你又要在吧台开工？",
+                 "猫的视频确实挺费流量。", "我先走了，链接发你了。记得开声音。"),
+        Exchange("我改了闹钟的铃声。", "总算不用我的声音了？",
+                 "别告诉我你录了新的。", "我先走了。明早七点，你会准时骂醒我。"),
+    ),
+    "sei": (
+        Exchange("我想坐门边。", "那儿风大，我把门带上。",
+                 "暖和点了？", "我先走了，谢谢你帮我留座。"),
+        Exchange("我今天走了条新路。", "捷径？",
+                 "多走两站也算捷径？", "我先走了。那条路有花店，值得绕一下。"),
+        Exchange("还好赶上了。", "你跑过来的？先喘口气。",
+                 "下次慢慢走，我会等你。", "我先走了。回去我保证不跑。"),
+        Exchange("外头有只小狗一直跟着我。", "戴红项圈的那只？",
+                 "它认得这条街上所有卖吃的店。", "我先走了。看来今天是它送我回家。"),
+        Exchange("我想学着自己调一杯。", "那你得看仔细了。",
+                 "第一步记住了吗？", "我先走了。第一步，先买个摇酒壶。"),
+    ),
+    "dorothy": (
+        Exchange("Jill，今天有人夸我成熟！", "你付钱雇的？",
+                 "好吧，今天确实挺有大人样。", "我先走了！这句也算，我记下啦。"),
+        Exchange("今天这杯我要给它取个新名字。", "别又拿我的名字做文章。",
+                 "你刚才是不是说了个 J？", "我先走了。菜单上见，亲爱的！"),
+        Exchange("猜猜我今天挣了多少？", "够把上次的账结了？",
+                 "找你的钱。剩下的省着点。", "我先走了！明天再来考你算术。"),
+        Exchange("等等，你换发型了？", "我把头发别到耳朵后面了。",
+                 "不许给我预约理发师。", "我先走了。那我明天带发夹来！"),
+        Exchange("我今天穿了双新鞋。", "难怪从街口就能听见你。",
+                 "鞋跟够结实的。", "我先走了！听脚步声就知道我走到哪儿啦。"),
+    ),
+    "stella": (
+        Exchange("手机先放你那儿。", "响了我也不接。",
+                 "它安静了整整一杯的时间。", "我先走了。看来偶尔关机也不错。"),
+        Exchange("窗边的位子有人吗？", "只有一摞旧杂志。",
+                 "那本你可以带走。", "我先走了。下次给你带最新一期。"),
+        Exchange("今天不用替我叫车。", "难得见你这么不赶时间。",
+                 "慢慢来，末班车还早。", "我先走了。今天想走一段路。"),
+        Exchange("你这儿有失物箱吗？", "找什么？",
+                 "这把伞？上周就放在这儿了。", "我先走了。这次我会看好它。"),
+        Exchange("我有个关于猫的问题。", "先说好，我家那位不接受采访。",
+                 "它只在半夜三点愿意聊天。", "我先走了。看来它和我家那只作息一样。"),
+    ),
+    "dana": (
+        Exchange("Jill，今天我也是客人。", "客人得付钱，Boss。",
+                 "我看见你往杯底塞钱了。", "我先走了。多的算小费！"),
+        Exchange("刚才搬箱子算不算锻炼？", "算。尤其是搬错那几箱。",
+                 "后门还有两箱。", "我先走了。喝完正好再练一组。"),
+        Exchange("我跟你打个赌。", "先说好，我不跟你掰手腕。",
+                 "赌我能不能猜到你想喝什么？", "我先走了。这局算你赢。"),
+        Exchange("这张凳子怎么又矮了？", "你坐的是我放包的那张。",
+                 "腿伸得开吗，Boss？", "我先走了。明天我带张像样的凳子来。"),
+        Exchange("我想给这儿弄个吉祥物。", "你站在门口就行了。",
+                 "对，就刚才那个姿势。", "我先走了。明天记得带相机！"),
+    ),
+}
+
+_OPENINGS = (
+    ("Jill，你有没有听见什么声音？", "你口袋里的零钱。", "我还以为是点唱机坏了。", "那东西可没这么准的拍子。"),
+    ("今天有人来问我们招不招人。", "你怎么说？", "我说得先问问首席调酒师。", "头衔又涨了。工资呢？"),
+    ("门口多了一把伞。", "先放在那儿吧。", "你知道是谁的？", "不知道。等下雨就知道了。"),
+    ("我今天学了个新魔术。", "硬币消失的那个？", "你怎么知道？", "因为收银机里少了一枚。"),
+    ("我给吧台买了盆植物。", "这次是真的？", "当然。你怎么还记得上次那盆？", "我给它浇了三个月的水。"),
+    ("你觉得我适合上电台吗？", "你打算聊什么？", "如何经营一家安静的酒吧。", "先试试安静五分钟。"),
+    ("谁把日历翻到下个月了？", "我。", "有什么好日子吗？", "发薪日。"),
+)
+
+_TASTES = {"sweet": "甜的", "bitter": "苦的", "sour": "酸的", "spicy": "辣的", "bubbly": "带气泡的"}
+_REQUESTS = {
+    "alma": "来杯{taste}",
+    "sei": "我想喝杯{taste}",
+    "dorothy": "我要一杯{taste}",
+    "stella": "麻烦给我一杯{taste}",
+    "dana": "给我来杯{taste}",
+}
+_ALCOHOL = {
+    AlcoholRequirement.REQUIRED: "要有酒精。",
+    AlcoholRequirement.FORBIDDEN: "别加酒精。",
+    AlcoholRequirement.ANY: "酒精随你。",
+}
+
+
+def _exchange(order: DrinkOrder, scene_id: str | None) -> Exchange:
+    # Daily events may repeat. The story day, not the service event allocated
+    # after mixing, ties the response to its original setup.
+    day = story_day_for_scene(scene_id or "") or story_day_for_scene(order.order_id)
+    choices = _EXCHANGES[order.customer_id]
+    return choices[(max(1, day) - 1) % len(choices)]
+
+
+def opening(day: int) -> ScenePackage:
+    lines = _OPENINGS[(day - 1) % len(_OPENINGS)]
+    return ScenePackage(
+        f"pre_opening_day_{day}_local",
+        tuple(
+            SceneLine(f"preopen_local_{i}", speaker, SPEAKER_PORTRAITS[speaker], "neutral", text)
+            for i, (speaker, text) in enumerate(zip(("dana", "jill") * 2, lines, strict=True), 1)
+        ),
+    )
+
+
+def _request_text(order: DrinkOrder) -> str:
+    request = _REQUESTS[order.customer_id].format(taste=_TASTES[order.preference_tags[0]])
+    return f"{request}，{_ALCOHOL[order.alcohol_requirement]}"
+
+
+def arrival(order: DrinkOrder, scene_id: str | None) -> ScenePackage:
+    exchange = _exchange(order, scene_id)
+    customer = order.customer_id
+    order = replace(
+        order,
+        display_text=_request_text(order),
+        preference_tags=order.preference_tags[:1],
+    )
+    return ScenePackage(
+        scene_id or f"local_order_{order.order_id}",
+        (
+            SceneLine("local_order_1", customer, SPEAKER_PORTRAITS[customer], "neutral",
+                      exchange.aside + order.display_text),
+            SceneLine("local_order_2", "jill", None, "neutral", exchange.reply),
+        ),
+        order=order,
+    )
+
+
+def wrong_drink_line(order: DrinkOrder, result: ServiceResult) -> str:
+    if result.beverage_id == "failed":
+        return "Jill，这杯喝起来有点怪。配方弄混了吗？"
+    if order.alcohol_requirement is AlcoholRequirement.REQUIRED and not result.alcoholic:
+        return "这杯没加酒精吧？我想喝的是带酒精的。"
+    if order.alcohol_requirement is AlcoholRequirement.FORBIDDEN and result.alcoholic:
+        return "这杯有酒精？我今天不能喝酒。"
+    taste = _TASTES.get(order.preference_tags[0], "清爽的")
+    return f"咦？我刚才要的是{taste}呀。"
+
+
+def reaction(order: DrinkOrder, result: ServiceResult, event_id: int, scene_id: str | None) -> ScenePackage:
+    customer = order.customer_id
+    if result.category is ServiceCategory.WRONG:
+        first = wrong_drink_line(order, result)
+        reply, goodbye = "抱歉，这杯不收钱。", "我先走了。下次再来吧。"
+    else:
+        exchange = _exchange(order, scene_id)
+        first = {
+            ServiceCategory.EXACT: f"{result.beverage_name}！正想喝这个。",
+            ServiceCategory.ACCEPTABLE: f"嗯，{result.beverage_name}。这个味道就对了。",
+            ServiceCategory.SPECIAL: f"这么大一杯{result.beverage_name}？够我慢慢喝了。",
+        }[result.category]
+        reply, goodbye = exchange.follow_up, exchange.goodbye
+        # Pre-upgrade and agent-mode orders did not include this setup.
+        if order.display_text != _request_text(order):
+            reply, goodbye = "合口味就好。", "我先走了，回头见，Jill。"
+    portrait = SPEAKER_PORTRAITS[customer]
+    return ScenePackage(
+        scene_id or f"local_order_result_{event_id}",
+        (
+            SceneLine("local_result_1", customer, portrait, "neutral", first),
+            SceneLine("local_result_2", "jill", None, "neutral", reply),
+            SceneLine("local_result_3", customer, portrait, "neutral", goodbye),
+        ),
+    )

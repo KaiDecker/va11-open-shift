@@ -576,7 +576,9 @@ class DailyStoryGraphTests(unittest.TestCase):
                 for order in orders:
                     self.assertEqual(len(order.preference_tags), 1)
                     self.assertIn("酒精", order.display_text)
-                    self.assertIn(service._local_flavor(order), order.display_text)
+                    taste = {"sweet": "甜的", "sour": "酸的", "spicy": "辣的",
+                             "bitter": "苦的", "bubbly": "带气泡的"}[order.preference_tags[0]]
+                    self.assertIn(taste, order.display_text)
                 self.assertEqual(service.prepare_daily_story_skeleton(day), graph)
             self.assertEqual(len(set(customers[4:8])), 4)
             self.assertEqual(flavors, {"sweet", "sour", "spicy", "bitter", "bubbly"})
@@ -590,7 +592,8 @@ class DailyStoryGraphTests(unittest.TestCase):
             self._ack_opening_gates(service, "music")
             arrival = service.open_scene({"request_id": "arrival"})
             self.assertEqual(len(arrival.lines), 2)
-            self.assertEqual(arrival.lines[0].text, arrival.order.display_text)
+            self.assertTrue(arrival.lines[0].text.endswith(arrival.order.display_text))
+            self.assertLess(len(arrival.order.display_text), len(arrival.lines[0].text))
             service.ack_scene(self._ack(arrival.scene_id, "ordered", "order_started"))
             drink = self._exact_drink("srush")
             drink["karmotrine"] = 0

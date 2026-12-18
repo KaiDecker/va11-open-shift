@@ -34,12 +34,25 @@ DeepSeek 只提出受限的行动、世界事件或对白草稿。规则层验�
 仅仅加了酒精不能算口味匹配。出杯时先保存实际饮品、收入以及对应反馈，再尝试可选的动态对白。
 如果玩家在反馈显示前退出，重开场景时以已提交的饮品为准。
 
+本地对白由 `local_dialogue.py` 生成。开场按七个营业日轮换，顾客按五组对话轮换。到店和出杯
+使用同一个营业日与角色选择话题。点单卡只显示调酒要求，完整对白单独保存。旧存档中没有
+铺垫的订单使用通用回应，出错时优先提示具体的口味、酒精或配方问题。
+
+### 启动与恢复
+
+启动器在写入运行文件前持有系统文件锁，退出时操作系统会释放锁。发现旧 INI 时，只在能识别
+会话且本机端口明确拒绝连接时替换文件。无法确认状态时保留原文件。启动器通过管道通知
+bridge 退出，进程意外结束也会关闭管道。下一次启动先恢复上次配对存档的世界状态，
+再创建本次会话的恢复点。回滚失败时保留恢复点供下次重试。
+
 ### 玩家实例
 
 便携包的 `Start.cmd` 启动 `runtime/open-shift.pyz`。程序先定位本机 Steam 游戏，检查必要资源，在
 `%LOCALAPPDATA%\OpenShift-Portable-版本号` 下临时构建独立副本并检查新增资源。通过后才更新
-`instance.json`。下次启动按来源路径、文件大小和修改时间复用副本。它不依赖安装器、WebView2 或目录链接。
-`Check.cmd` 用临时数据库和独立的运行时文件测试服务与第一天准备，不启动游戏。
+`instance.json`。下次启动按来源路径、文件大小和修改时间复用副本。检查范围包括原版与副本中的
+EXE、DLL 以及 `answer`、`scripts`、`sounds` 下的文件。资源缺失或变化时创建新副本，
+保留旧副本。玩家修改 `options.ini` 不触发重建。
+`Check.cmd` 检查运行文件冲突后，用临时数据库和独立的运行时文件测试服务与第一天准备，不启动游戏。
 正常启动时，GameMaker 仍通过本机 HTTP 访问 Python 服务，获取点单、结算结果和存档配对信息。
 
 安装器为每个版本创建独立的实例根目录。实例包含补丁后的 `data.win`、可写的选项文件和
@@ -60,8 +73,8 @@ DeepSeek 只提出受限的行动、世界事件或对白草稿。规则层验�
 ```powershell
 $env:PYTHONPATH = "src"
 python -m open_shift build-data-delta --original-data-win work/original.data.win --patched-data-win work/patched.data.win --output work/data-win.delta
-python packaging/build-portable.py --version 0.24.0-portable1 --delta work/data-win.delta --output work/out
-python packaging/build-portable.py --version 0.24.0-portable1 --delta work/data-win.delta --output work/out --runtime work/python-3.13.12-embed-amd64.zip
+python packaging/build-portable.py --version 0.24.0-portable2 --delta work/data-win.delta --output work/out
+python packaging/build-portable.py --version 0.24.0-portable2 --delta work/data-win.delta --output work/out --runtime work/python-3.13.12-embed-amd64.zip
 ```
 
 ### 角色记忆
