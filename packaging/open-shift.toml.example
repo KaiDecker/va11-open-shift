@@ -9,4 +9,5 @@ max_calls = 100000
 thinking = "disabled"
 
 [world]
+experience_mode = "local"
 prefetch_days = 0

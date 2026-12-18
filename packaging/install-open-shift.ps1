@@ -15,7 +15,7 @@ $packageRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $packageManifest = Join-Path $packageRoot "PACKAGE_MANIFEST.json"
 $packageVersion = "development"
 if (Test-Path -LiteralPath $packageManifest -PathType Leaf) {
-    try { $packageVersion = [string] ((Get-Content -LiteralPath $packageManifest -Raw | ConvertFrom-Json).package_version) } catch { }
+    try { $packageVersion = [string] ((Get-Content -Encoding UTF8 -LiteralPath $packageManifest -Raw | ConvertFrom-Json).package_version) } catch { }
 }
 if ([string]::IsNullOrWhiteSpace($packageVersion)) { $packageVersion = "development" }
 $safeVersion = [regex]::Replace($packageVersion, '[^A-Za-z0-9._-]', '-').Trim('-','.')
@@ -24,7 +24,7 @@ $existingStatePath = Join-Path $packageRoot "install.json"
 if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $reuseInstalledRoot = $false
     if (Test-Path -LiteralPath $existingStatePath -PathType Leaf) {
-        try { $reuseInstalledRoot = ([string] ((Get-Content -LiteralPath $existingStatePath -Raw | ConvertFrom-Json).package_version) -eq $packageVersion) } catch { }
+        try { $reuseInstalledRoot = ([string] ((Get-Content -Encoding UTF8 -LiteralPath $existingStatePath -Raw | ConvertFrom-Json).package_version) -eq $packageVersion) } catch { }
     }
     $InstallDir = if ($reuseInstalledRoot) { $packageRoot } else { Join-Path $env:LOCALAPPDATA ("OpenShift-" + $safeVersion) }
 }
@@ -65,7 +65,7 @@ function Get-SteamRoots {
         $vdf = Join-Path $steamRoot "steamapps\libraryfolders.vdf"
         if (-not (Test-Path -LiteralPath $vdf -PathType Leaf)) { continue }
         try {
-            $content = Get-Content -LiteralPath $vdf -Raw
+            $content = Get-Content -Encoding UTF8 -LiteralPath $vdf -Raw
             foreach ($match in [regex]::Matches($content, '"path"\s+"([^"]+)"')) {
                 Add-SteamRoot $roots $match.Groups[1].Value.Replace('\\', '\')
             }
@@ -190,18 +190,18 @@ $instanceId = [guid]::NewGuid().ToString("N")
 $alreadyInstalled = $false
 if ((Test-Path -LiteralPath $patchRecord -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $copyRoot "data.win") -PathType Leaf)) {
     try {
-        $priorPatch = Get-Content -LiteralPath $patchRecord -Raw | ConvertFrom-Json
+        $priorPatch = Get-Content -Encoding UTF8 -LiteralPath $patchRecord -Raw | ConvertFrom-Json
         $priorStatePath = Join-Path $installRoot "install.json"
-        $priorState = if (Test-Path -LiteralPath $priorStatePath -PathType Leaf) { Get-Content -LiteralPath $priorStatePath -Raw | ConvertFrom-Json } else { $null }
+        $priorState = if (Test-Path -LiteralPath $priorStatePath -PathType Leaf) { Get-Content -Encoding UTF8 -LiteralPath $priorStatePath -Raw | ConvertFrom-Json } else { $null }
         $currentHash = Get-Sha256Hex (Join-Path $copyRoot "data.win")
         $linksReady = $false
         if (Test-Path -LiteralPath $linkManifest -PathType Leaf) {
             try {
-                $linkState = Get-Content -LiteralPath $linkManifest -Raw | ConvertFrom-Json
+                $linkState = Get-Content -Encoding UTF8 -LiteralPath $linkManifest -Raw | ConvertFrom-Json
                 $linksReady = ([string] $linkState.data_win -eq "patched-copy") -and
                     ([string] $linkState.steam_game_dir).TrimEnd('\') -ieq ([IO.Path]::GetFullPath($SteamGameDir)).TrimEnd('\') -and
                     @($linkState.links).Count -gt 0 -and
-                    (@($linkState.links) | ForEach-Object { Test-Path -LiteralPath (Join-Path $copyRoot ([string] $_.path)) }).Count -eq @($linkState.links).Count
+                    @($linkState.links | Where-Object { -not (Test-Path -LiteralPath (Join-Path $copyRoot ([string] $_.path))) }).Count -eq 0
                 if ($linksReady) { $instanceId = [string] $linkState.instance_id }
             } catch { $linksReady = $false }
         }
@@ -232,7 +232,7 @@ if ($alreadyInstalled) {
 $linkEntries = @()
 if (Test-Path -LiteralPath $linkManifest -PathType Leaf) {
     try {
-        $linkDocument = Get-Content -LiteralPath $linkManifest -Raw | ConvertFrom-Json
+        $linkDocument = Get-Content -Encoding UTF8 -LiteralPath $linkManifest -Raw | ConvertFrom-Json
         $linkEntries = @($linkDocument.links)
         if ([string]::IsNullOrWhiteSpace($instanceId) -and $linkDocument.instance_id) {
             $instanceId = [string] $linkDocument.instance_id
@@ -266,10 +266,20 @@ prefetch_days = 0
 } else {
     # Preserve an existing player's provider settings while making the new
     # mode explicit for the runtime and launcher.
-    $configText = Get-Content -LiteralPath $config -Raw
-    if ($configText -notmatch '(?m)^\s*experience_mode\s*=') {
-        if ($configText -match '(?ms)^\[world\]\s*$') {
-            $configText = [regex]::Replace($configText, '(?m)^\[world\]\s*$', "[world]`r`nexperience_mode = `"$ExperienceMode`"", 1)
+    $configText = [IO.File]::ReadAllText($config)
+    $modePattern = '(?m)^([ \t]*experience_mode[ \t]*=[ \t]*)"(local|agent)"'
+    if ($configText -match $modePattern) {
+        if ($PSBoundParameters.ContainsKey("ExperienceMode")) {
+            $configText = [regex]::Replace($configText, $modePattern, ('${1}"' + $ExperienceMode + '"'))
+            Write-Utf8NoBom $config $configText
+        } else {
+            $ExperienceMode = $Matches[2]
+        }
+    } elseif ($configText -match '(?m)^[ \t]*experience_mode[ \t]*=') {
+        throw "Unsupported experience_mode in open-shift.toml. Use double quotes around local or agent."
+    } else {
+        if ($configText -match '(?m)^\[world\][ \t]*\r?$') {
+            $configText = [regex]::Replace($configText, '(?m)^\[world\][ \t]*\r?$', "[world]`r`nexperience_mode = `"$ExperienceMode`"")
         } else {
             $configText = $configText.TrimEnd() + "`r`n`r`n[world]`r`nexperience_mode = `"$ExperienceMode`"`r`n"
         }
@@ -313,8 +323,8 @@ $launcherText = @"
 `$ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Security
 `$root = Split-Path -Parent `$MyInvocation.MyCommand.Path
-`$state = Get-Content -LiteralPath (Join-Path `$root "install.json") -Raw | ConvertFrom-Json
-`$configText = if (Test-Path -LiteralPath `$state.config) { Get-Content -LiteralPath `$state.config -Raw } else { "" }
+`$state = Get-Content -Encoding UTF8 -LiteralPath (Join-Path `$root "install.json") -Raw | ConvertFrom-Json
+`$configText = if (Test-Path -LiteralPath `$state.config) { Get-Content -Encoding UTF8 -LiteralPath `$state.config -Raw } else { "" }
 `$experienceMode = if (`$configText -match '(?m)^\s*experience_mode\s*=\s*"(local|agent)"') { [string] `$Matches[1] } elseif (`$state.experience_mode) { [string] `$state.experience_mode } else { "agent" }
 `$secretFile = Join-Path `$root "api-key.dpapi"
 `$env:OPEN_SHIFT_TIMING_LOG = Join-Path `$root "timing.log"

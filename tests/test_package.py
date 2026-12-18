@@ -101,6 +101,16 @@ class PackageTests(unittest.TestCase):
             with self.assertRaisesRegex(PackageError, "archive validation"):
                 _validate_archive(truncated, ("README.md",))
 
+    def test_launcher_syncs_mode_after_webview_is_ready(self) -> None:
+        root = Path(__file__).resolve().parents[1] / "packaging"
+        host = (root / "native" / "OpenShiftSetup.cpp").read_text(encoding="utf-8")
+        ui = (root / "webview" / "index.html").read_text(encoding="utf-8")
+        self.assertLess(ui.index("window.setState=setState"), ui.index("send('ready')"))
+        self.assertIn('action == L"ready"', host)
+        self.assertIn("if (text.empty()) return pendingExperienceMode;", host)
+        self.assertIn("key:experience.value==='agent'?key.value:''", ui)
+        self.assertIn("document.getElementById('keyField').hidden=!agent", ui)
+
     def test_player_install_contract_does_not_target_steam_or_ship_secrets(self) -> None:
         root = Path(__file__).resolve().parents[1]
         installer = (root / "packaging" / "install-open-shift.ps1").read_text(encoding="utf-8")

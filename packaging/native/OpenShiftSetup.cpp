@@ -208,7 +208,7 @@ public:
 
     std::wstring ReadExperienceMode(const std::wstring& path) {
         std::wstring text = ReadUtf8(path);
-        if (text.empty()) return L"local";
+        if (text.empty()) return pendingExperienceMode;
         size_t section = text.find(L"[world]");
         if (section == std::wstring::npos) return L"agent";
         size_t sectionEnd = text.find(L"\n[", section + 1);
@@ -290,7 +290,7 @@ public:
         PROCESS_INFORMATION info{};
         if (!CreateProcessW(nullptr, commandLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, root.c_str(), &startup, &info)) { ClosePipe(); State(L"无法启动 PowerShell 子进程。", false); return; }
         CloseHandle(info.hThread); CloseHandle(outputWrite); outputWrite = nullptr; process = info.hProcess; activeLog = log; installing = script.find(L"install-open-shift.ps1") != std::wstring::npos; launchConfirmed = false;
-        State(installing ? L"正在校验 Steam 文件并生成隔离副本..." : L"正在使用 DeepSeek 准备 Open Shift 营业日...", true);
+        State(installing ? L"正在校验 Steam 文件并生成隔离副本..." : L"正在准备 OPEN SHIFT 营业日...", true);
     }
 
     HANDLE outputWrite = nullptr;
@@ -323,7 +323,16 @@ public:
 
     std::wstring GetTempPathString() { wchar_t path[MAX_PATH]{}; GetTempPathW(MAX_PATH, path); return std::wstring(path).append(L"open-shift-").append(std::to_wstring(GetCurrentProcessId())); }
 
-    void StartGame() { std::wstring launcher = Join(installDir, L"Start-Open-Shift.ps1"); if (!FileExists(launcher)) { State(L"请先安装 Open Shift。", false); return; } StartPowerShell(launcher, {}, Join(installDir, L"launcher.log")); }
+    void StartGame() {
+        std::wstring launcher = Join(installDir, L"Start-Open-Shift.ps1");
+        if (!FileExists(launcher)) { State(L"请先安装 Open Shift。", false); return; }
+        if (ReadExperienceMode(Join(installDir, L"open-shift.toml")) == L"agent"
+            && !FileExists(Join(installDir, L"api-key.dpapi"))) {
+            State(L"请先保存 DeepSeek API Key，或切换到本地无 API 模式。", false);
+            return;
+        }
+        StartPowerShell(launcher, {}, Join(installDir, L"launcher.log"));
+    }
 
     void OpenReleasePage(const std::wstring& requested) {
         // The URL normally comes from GitHub's API. Keep an allowlist here so
@@ -382,6 +391,7 @@ public:
 
     void Message(const std::wstring& message) {
         std::wstring action = JsonValue(message, L"action");
+        if (action == L"ready") { State(L"就绪。Steam 原版文件保持只读。", process != nullptr); return; }
         if (process && action != L"logs") { State(L"当前操作仍在进行，请稍候。", true); return; }
         if (action == L"browse") Browse(); else if (action == L"saveKey") SaveKey(JsonValue(message, L"value")); else if (action == L"install") Install(JsonValue(message, L"steam"), JsonValue(message, L"key"), JsonValue(message, L"experienceMode")); else if (action == L"start") StartGame(); else if (action == L"thinking") Thinking(JsonValue(message, L"value")); else if (action == L"experience") Experience(JsonValue(message, L"value")); else if (action == L"steamChanged") { selectedGame = JsonValue(message, L"value"); State(L"已更新 Steam 游戏目录。", false); } else if (action == L"logs") { std::wstring log = activeLog.empty() ? Join(installDir, L"launcher.log") : activeLog; if (FileExists(log)) ShellExecuteW(window, L"open", L"notepad.exe", Quote(log).c_str(), nullptr, SW_SHOWNORMAL); else State(L"目前还没有可打开的日志。", false); } else if (action == L"updateOpen") CheckUpdates(); else if (action == L"export") ExportDiagnostics(); else if (action == L"uninstall") { if (MessageBoxW(window, L"确定删除 OPEN SHIFT 的隔离实例吗？\n\nSteam 原版文件和玩家存档不会被删除。", L"OPEN SHIFT 卸载", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) != IDYES) return; std::wstring script = Join(installDir, L"packaging\\uninstall-open-shift.ps1"); if (!FileExists(script)) { State(L"没有找到卸载脚本。", false); return; } ShellExecuteW(window, L"open", L"powershell.exe", (L"-NoProfile -ExecutionPolicy Bypass -File " + Quote(script) + L" -InstallDir " + Quote(installDir) + L" -WaitForProcessId " + std::to_wstring(GetCurrentProcessId())).c_str(), nullptr, SW_HIDE); PostMessageW(window, WM_CLOSE, 0, 0); }
     }
@@ -411,7 +421,7 @@ void InitializeBrowser(Launcher& app) {
             app.controller = controller; controller->get_CoreWebView2(&app.webview);
             app.webview->add_WebMessageReceived(Callback<ICoreWebView2WebMessageReceivedEventHandler>([&app](ICoreWebView2*, ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT { LPWSTR raw = nullptr; if (SUCCEEDED(args->TryGetWebMessageAsString(&raw))) { app.Message(raw); CoTaskMemFree(raw); } return S_OK; }).Get(), nullptr);
             RECT bounds{}; GetClientRect(app.window, &bounds); controller->put_Bounds(bounds);
-            std::wstring page = Join(app.root, L"packaging\\webview\\index.html"), uri = L"file:///" + page; std::replace(uri.begin(), uri.end(), L'\\', L'/'); app.webview->Navigate(uri.c_str()); app.State(L"就绪。Steam 原版文件保持只读。", false); return S_OK;
+            std::wstring page = Join(app.root, L"packaging\\webview\\index.html"), uri = L"file:///" + page; std::replace(uri.begin(), uri.end(), L'\\', L'/'); return app.webview->Navigate(uri.c_str());
         }).Get());
     }).Get());
 }

@@ -41,8 +41,10 @@ OPEN SHIFT 是一个基于 VA-11 HALL-A Windows 版的社区 Mod。它发生在�
 目前只支持 Windows。你需要：
 
 - 自己购买并安装的 VA-11 HALL-A Steam 版本；
-- 自己的 DeepSeek API Key；
+- 仅在选择 Agent 模式时需要自己的 DeepSeek API Key，本地模式无需密钥；
 - 一台能够运行原版游戏的 Windows x64 电脑。
+
+双模式已加入当前源码。旧版预览包可能仍需密钥，请以包内启动器为准。
 
 从 [Releases](https://github.com/KaiDecker/va11-open-shift/releases) 下载最新的 Windows 预览包，按照 [安装说明](packaging/INSTALL.md) 操作。安装过程会读取你的 Steam 游戏目录，在独立版本目录生成补丁后的 `data.win`，并通过 Windows 链接复用其余只读资源；Steam 原版文件不会被修改。
 
