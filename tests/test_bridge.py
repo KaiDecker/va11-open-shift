@@ -317,6 +317,24 @@ class BridgeApplicationTests(unittest.TestCase):
         self.assertEqual(set(legacy_result.body), {"protocol_version", "request_id", "scene"})
         self.assertEqual(legacy_result.body["scene"]["scene_id"], "async_scene")
 
+    def test_failed_scene_result_stops_polling_without_exposing_provider_details(self) -> None:
+        def fail(request):
+            raise RuntimeError("private provider detail")
+
+        app = BridgeApplication(BridgeConfig(token=TOKEN, port=0), scene_provider=fail)
+        request = {"protocol_version": 1, "request_id": "broken", "client_session_id": self.session_id}
+        app.handle("POST", "/v1/scenes/jobs", self.headers, encoded(request))
+        route = "/v1/scenes/jobs/job_broken/result"
+        for _ in range(100):
+            result = app.handle("GET", route, self.headers)
+            if result.status != 202:
+                break
+            threading.Event().wait(0.01)
+        self.assertEqual(result.status, 503)
+        self.assertEqual(result.body["status"], "failed")
+        self.assertNotIn("private provider detail", json.dumps(result.body))
+        self.assertEqual(app.handle("GET", "/v1/orders/jobs/job_broken", self.headers).status, 400)
+
     def test_scene_job_request_id_conflict_is_rejected(self) -> None:
         app = BridgeApplication(BridgeConfig(token=TOKEN, port=0))
         request = {

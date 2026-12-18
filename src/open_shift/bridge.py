@@ -374,13 +374,9 @@ class BridgeApplication:
         self._save_restore_requests: dict[str, tuple[str, dict[str, Any]]] = {}
         self._tablet_feed_requests: dict[str, tuple[str, dict[str, Any]]] = {}
         self._story_prepare_requests: dict[str, tuple[str, dict[str, Any]]] = {}
-        # Scene jobs keep the HTTP request short while the provider works in a
-        # background thread.  The legacy synchronous endpoint remains intact
-        # for older clients and as a fallback.
-        self._scene_jobs: dict[str, dict[str, Any]] = {}
-        self._scene_jobs_by_request: dict[str, str] = {}
-        self._order_jobs: dict[str, dict[str, Any]] = {}
-        self._order_jobs_by_request: dict[str, str] = {}
+        # The job ID already encodes both the kind and request ID. Store only
+        # a conflict fingerprint and the public status, never the raw request.
+        self._jobs: dict[str, tuple[bytes, dict[str, Any]]] = {}
         self._order_resolution_locks: dict[str, threading.Lock] = {}
         self._cache_lock = threading.Lock()
 
@@ -438,22 +434,12 @@ class BridgeApplication:
                     202, self._record_client_diagnostic(_require_object(body))
                 )
             if method == "GET" and route.startswith("/v1/scenes/jobs/"):
-                if route.endswith("/result"):
-                    job_id = route.split("/")[-2]
-                    result = self._scene_job_result(job_id)
-                    return BridgeResponse(result.pop("_http_status", 200), result)
-                job_id = route.rsplit("/", 1)[-1]
-                return BridgeResponse(200, self._scene_job_status(job_id))
+                return self._poll_job("scene", route.removeprefix("/v1/scenes/jobs/"))
             if method == "GET" and route.startswith("/v1/orders/jobs/"):
-                if route.endswith("/result"):
-                    job_id = route.split("/")[-2]
-                    result = self._order_job_result(job_id)
-                    return BridgeResponse(result.pop("_http_status", 200), result)
-                job_id = route.rsplit("/", 1)[-1]
-                return BridgeResponse(200, self._order_job_status(job_id))
+                return self._poll_job("order", route.removeprefix("/v1/orders/jobs/"))
             if method == "POST" and route == "/v1/scenes/jobs":
                 try:
-                    return BridgeResponse(202, self._submit_scene_job(_require_object(body)))
+                    return BridgeResponse(202, self._submit_job("scene", _require_object(body)))
                 except BridgeError:
                     raise
                 except Exception as error:
@@ -506,7 +492,7 @@ class BridgeApplication:
                     ) from None
             if method == "POST" and route == "/v1/orders/jobs":
                 try:
-                    return BridgeResponse(202, self._submit_order_job(_require_object(body)))
+                    return BridgeResponse(202, self._submit_job("order", _require_object(body)))
                 except BridgeError:
                     raise
                 except Exception as error:
@@ -670,7 +656,8 @@ class BridgeApplication:
         emit_timing("client_event", **safe)
         return {"status": "accepted", "request_id": request_id}
 
-    def _open_scene(self, request: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _validate_scene_request(request: Mapping[str, Any]) -> str:
         _require_fields(
             request, {"protocol_version", "request_id", "client_session_id"}
         )
@@ -680,6 +667,10 @@ class BridgeApplication:
             raise BridgeError(
                 409, "protocol_mismatch", "client protocol version was not supported"
             )
+        return request_id
+
+    def _open_scene(self, request: dict[str, Any]) -> dict[str, Any]:
+        request_id = self._validate_scene_request(request)
         with self._cache_lock:
             prior = self._open_requests.get(request_id)
             if prior is not None:
@@ -704,150 +695,7 @@ class BridgeApplication:
     def _utc_timestamp() -> str:
         return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
-    def _submit_scene_job(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Queue scene generation and return a pollable, secret-free job record."""
-
-        _require_fields(request, {"protocol_version", "request_id", "client_session_id"})
-        request_id = _require_request_id(request["request_id"])
-        _require_request_id(request["client_session_id"])
-        if request["protocol_version"] != PROTOCOL_VERSION:
-            raise BridgeError(409, "protocol_mismatch", "client protocol version was not supported")
-        request_digest = hashlib.sha256(_canonical_json(request)).hexdigest()
-        with self._cache_lock:
-            existing_id = self._scene_jobs_by_request.get(request_id)
-            if existing_id is not None:
-                existing = self._scene_jobs[existing_id]
-                if not hmac.compare_digest(existing["request_digest"], request_digest):
-                    raise BridgeError(409, "request_id_conflict", "request_id was already used with different content")
-                return self._public_scene_job(existing)
-            job_id = "job_" + request_id
-            now = self._utc_timestamp()
-            record: dict[str, Any] = {
-                "job_id": job_id,
-                "request_id": request_id,
-                "request": dict(request),
-                "request_digest": request_digest,
-                "status": "queued",
-                "created_at": now,
-                "started_at": None,
-                "completed_at": None,
-                "elapsed_ms": None,
-                "attempt": 1,
-                "scene": None,
-                "error": None,
-                "speaker_hint": None,
-            }
-            if self._scene_hint_provider is not None:
-                hint = self._scene_hint_provider(request)
-                if hint is not None and hint not in ALLOWED_SPEAKERS:
-                    raise ValueError("scene speaker hint was invalid")
-                record["speaker_hint"] = hint
-            self._scene_jobs[job_id] = record
-            self._scene_jobs_by_request[request_id] = job_id
-        emit_timing("scene_job_queued", request_id=request_id, job_id=job_id, attempt=1)
-        worker = threading.Thread(
-            target=self._run_scene_job,
-            args=(job_id,),
-            name=f"open-shift-scene-{request_id}",
-            # A non-daemon worker lets the interpreter flush the final timing
-            # record before exit. Provider calls have their own bounded
-            # timeout, so this cannot leave the player stuck indefinitely.
-            daemon=False,
-        )
-        worker.start()
-        return self._public_scene_job(record)
-
-    def _public_scene_job(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        value = {
-            "protocol_version": PROTOCOL_VERSION,
-            "job_id": record["job_id"],
-            "request_id": record["request_id"],
-            "status": record["status"],
-            "created_at": record["created_at"],
-            "started_at": record["started_at"],
-            "completed_at": record["completed_at"],
-            "elapsed_ms": record["elapsed_ms"],
-            "attempt": record["attempt"],
-            "speaker_hint": record.get("speaker_hint") or "",
-        }
-        if record.get("scene") is not None:
-            value["scene"] = record["scene"]
-        if record.get("error") is not None:
-            value["error"] = record["error"]
-        return value
-
-    def _run_scene_job(self, job_id: str) -> None:
-        with self._cache_lock:
-            record = self._scene_jobs.get(job_id)
-            if record is None:
-                return
-            record["status"] = "running"
-            record["started_at"] = self._utc_timestamp()
-            request = dict(record["request"])
-        started = monotonic_seconds()
-        emit_timing("scene_job_started", request_id=record["request_id"], job_id=job_id, attempt=1)
-        try:
-            scene = self._scene_provider(request) if self._scene_provider is not None else self.scene
-            if not isinstance(scene, ScenePackage):
-                raise TypeError("scene provider returned an invalid package")
-        except Exception as error:
-            elapsed_ms = round((monotonic_seconds() - started) * 1000)
-            error_code = type(error).__name__
-            with self._cache_lock:
-                record["status"] = "failed"
-                record["completed_at"] = self._utc_timestamp()
-                record["elapsed_ms"] = elapsed_ms
-                record["error"] = {"code": error_code, "message": "scene generation failed"}
-            emit_timing("scene_job_failed", request_id=record["request_id"], job_id=job_id, elapsed_ms=elapsed_ms, error_type=error_code)
-            self._report_error("scene job generation", error)
-            return
-        elapsed_ms = round((monotonic_seconds() - started) * 1000)
-        with self._cache_lock:
-            record["status"] = "ready"
-            record["completed_at"] = self._utc_timestamp()
-            record["elapsed_ms"] = elapsed_ms
-            record["scene"] = scene.to_gamemaker_dict()
-        emit_timing("scene_job_ready", request_id=record["request_id"], job_id=job_id, elapsed_ms=elapsed_ms, line_count=len(scene.lines))
-
-    def _scene_job_status(self, job_id: str) -> dict[str, Any]:
-        if not re.fullmatch(r"job_[A-Za-z0-9][A-Za-z0-9._-]{0,63}", job_id):
-            raise BridgeError(400, "invalid_job_id", "scene job identifier was invalid")
-        with self._cache_lock:
-            record = self._scene_jobs.get(job_id)
-            if record is None:
-                raise BridgeError(404, "unknown_job", "scene job was not found")
-            return self._public_scene_job(record)
-
-    def _scene_job_result(self, job_id: str) -> dict[str, Any]:
-        """Return a legacy scene response once a job is ready.
-
-        This bridge keeps the GameMaker decoder small: pending results are
-        HTTP 202, while a ready result deliberately has the same three-field
-        shape as ``/v1/scenes/open``.
-        """
-
-        if not re.fullmatch(r"job_[A-Za-z0-9][A-Za-z0-9._-]{0,63}", job_id):
-            raise BridgeError(400, "invalid_job_id", "scene job identifier was invalid")
-        with self._cache_lock:
-            record = self._scene_jobs.get(job_id)
-            if record is None:
-                raise BridgeError(404, "unknown_job", "scene job was not found")
-            status = record["status"]
-            if status != "ready":
-                return {
-                    "_http_status": 202,
-                    "protocol_version": PROTOCOL_VERSION,
-                    "request_id": record["request_id"],
-                    "job_id": job_id,
-                    "status": status,
-                }
-            return {
-                "protocol_version": PROTOCOL_VERSION,
-                "request_id": record["request_id"],
-                "scene": record["scene"],
-            }
-
-    def _validate_order_job_request(self, request: Mapping[str, Any]) -> str:
+    def _validate_order_request(self, request: Mapping[str, Any]) -> str:
         _require_fields(
             request,
             {
@@ -871,149 +719,104 @@ class BridgeApplication:
             raise BridgeError(404, "unknown_order", "order resolution was not enabled")
         return request_id
 
-    def _submit_order_job(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Queue the potentially slow order resolution and return immediately."""
-
-        request_id = self._validate_order_job_request(request)
-        request_digest = hashlib.sha256(_canonical_json(request)).hexdigest()
+    def _submit_job(self, kind: str, request: dict[str, Any]) -> dict[str, Any]:
+        scene = kind == "scene"
+        request_id = self._validate_scene_request(request) if scene else self._validate_order_request(request)
+        job_id = ("job_" if scene else "order_job_") + request_id
+        digest = hashlib.sha256(_canonical_json(request)).digest()
         with self._cache_lock:
-            existing_id = self._order_jobs_by_request.get(request_id)
-            if existing_id is not None:
-                existing = self._order_jobs[existing_id]
-                if not hmac.compare_digest(existing["request_digest"], request_digest):
+            previous = self._jobs.get(job_id)
+            if previous is not None:
+                if not hmac.compare_digest(previous[0], digest):
                     raise BridgeError(409, "request_id_conflict", "request_id was already used with different content")
-                return self._public_order_job(existing)
-            job_id = "order_job_" + request_id
-            record: dict[str, Any] = {
-                "job_id": job_id,
-                "request_id": request_id,
-                "request": dict(request),
-                "request_digest": request_digest,
-                "status": "queued",
-                "created_at": self._utc_timestamp(),
-                "started_at": None,
-                "completed_at": None,
-                "elapsed_ms": None,
-                "attempt": 1,
-                "result": None,
-                "error": None,
+                return dict(previous[1])
+            status: dict[str, Any] = {
+                "protocol_version": PROTOCOL_VERSION,
+                "job_id": job_id, "request_id": request_id, "status": "queued",
+                "created_at": self._utc_timestamp(), "started_at": None,
+                "completed_at": None, "elapsed_ms": None, "attempt": 1,
             }
-            self._order_jobs[job_id] = record
-            self._order_jobs_by_request[request_id] = job_id
-        emit_timing("order_job_queued", request_id=request_id, job_id=job_id, order_id=request["order_id"], attempt=1)
-        worker = threading.Thread(
-            target=self._run_order_job,
-            args=(job_id,),
-            name=f"open-shift-order-{request_id}",
-            daemon=False,
-        )
-        worker.start()
-        return self._public_order_job(record)
+            if scene:
+                hint = self._scene_hint_provider(request) if self._scene_hint_provider else None
+                if hint is not None and hint not in ALLOWED_SPEAKERS:
+                    raise ValueError("scene speaker hint was invalid")
+                status["speaker_hint"] = hint or ""
+            self._jobs[job_id] = (digest, status)
+            details = {"job_id": job_id, "request_id": request_id}
+            if not scene:
+                details["order_id"] = request["order_id"]
+            emit_timing(f"{kind}_job_queued", **details, attempt=1)
+            try:
+                threading.Thread(
+                    target=self._run_job,
+                    args=(kind, status, request, details),
+                    name=f"open-shift-{kind}-{request_id}",
+                    daemon=False,
+                ).start()
+            except Exception:
+                del self._jobs[job_id]
+                raise
+            return dict(status)
 
-    @staticmethod
-    def _public_order_job(record: Mapping[str, Any]) -> dict[str, Any]:
-        value: dict[str, Any] = {
-            "protocol_version": PROTOCOL_VERSION,
-            "job_id": record["job_id"],
-            "request_id": record["request_id"],
-            "status": record["status"],
-            "created_at": record["created_at"],
-            "started_at": record["started_at"],
-            "completed_at": record["completed_at"],
-            "elapsed_ms": record["elapsed_ms"],
-            "attempt": record["attempt"],
-        }
-        if record.get("error") is not None:
-            value["error"] = record["error"]
-        if record.get("result") is not None:
-            value["result"] = record["result"]
-        return value
-
-    def _run_order_job(self, job_id: str) -> None:
+    def _run_job(
+        self, kind: str, status: dict[str, Any], request: dict[str, Any], details: dict[str, Any],
+    ) -> None:
         with self._cache_lock:
-            record = self._order_jobs.get(job_id)
-            if record is None:
-                return
-            record["status"] = "running"
-            record["started_at"] = self._utc_timestamp()
-            request = dict(record["request"])
-            request_id = str(record["request_id"])
+            status.update(status="running", started_at=self._utc_timestamp())
         started = monotonic_seconds()
-        emit_timing("order_job_started", request_id=request_id, job_id=job_id, order_id=request["order_id"], attempt=1)
+        emit_timing(f"{kind}_job_started", **details, attempt=1)
         try:
-            response = self._resolve_order(request)
-        except Exception as error:
-            elapsed_ms = round((monotonic_seconds() - started) * 1000)
-            error_code = error.code if isinstance(error, BridgeError) else type(error).__name__
+            if kind == "scene":
+                scene = self._scene_provider(request) if self._scene_provider is not None else self.scene
+                if not isinstance(scene, ScenePackage):
+                    raise TypeError("scene provider returned an invalid package")
+                payload = {"scene": scene.to_gamemaker_dict()}
+                details["line_count"] = len(scene.lines)
+            else:
+                response = self._resolve_order(request)
+                payload = {"result": response}
+                details["result_category"] = response["result"]["category"]
+        except Exception as exc:
+            code = exc.code if kind == "order" and isinstance(exc, BridgeError) else type(exc).__name__
+            operation = "generation" if kind == "scene" else "resolution"
+            elapsed = round((monotonic_seconds() - started) * 1000)
             with self._cache_lock:
-                record["status"] = "failed"
-                record["completed_at"] = self._utc_timestamp()
-                record["elapsed_ms"] = elapsed_ms
-                record["error"] = {"code": error_code, "message": "order resolution failed"}
-            emit_timing(
-                "order_job_failed",
-                request_id=request_id,
-                job_id=job_id,
-                order_id=request["order_id"],
-                elapsed_ms=elapsed_ms,
-                error_type=type(error).__name__,
-            )
-            self._report_error("order job resolution", error)
+                status.update(
+                    status="failed", completed_at=self._utc_timestamp(), elapsed_ms=elapsed,
+                    error={"code": code, "message": f"{kind} {operation} failed"},
+                )
+            emit_timing(f"{kind}_job_failed", **details, elapsed_ms=elapsed, error_type=type(exc).__name__)
+            self._report_error(f"{kind} job {operation}", exc)
             return
-        elapsed_ms = round((monotonic_seconds() - started) * 1000)
-        result = {
-            "protocol_version": PROTOCOL_VERSION,
-            "request_id": request_id,
-            **response,
-        }
+        elapsed = round((monotonic_seconds() - started) * 1000)
         with self._cache_lock:
-            record["status"] = "ready"
-            record["completed_at"] = self._utc_timestamp()
-            record["elapsed_ms"] = elapsed_ms
-            record["result"] = result
-        emit_timing(
-            "order_job_ready",
-            request_id=request_id,
-            job_id=job_id,
-            order_id=request["order_id"],
-            result_category=result["result"]["category"],
-            elapsed_ms=elapsed_ms,
-        )
+            status.update(status="ready", completed_at=self._utc_timestamp(), elapsed_ms=elapsed, **payload)
+        emit_timing(f"{kind}_job_ready", **details, elapsed_ms=elapsed)
 
-    def _order_job_status(self, job_id: str) -> dict[str, Any]:
-        if not re.fullmatch(r"order_job_[A-Za-z0-9][A-Za-z0-9._-]{0,63}", job_id):
-            raise BridgeError(400, "invalid_job_id", "order job identifier was invalid")
+    def _poll_job(self, kind: str, path: str) -> BridgeResponse:
+        job_id, _, operation = path.partition("/")
+        prefix = "job_" if kind == "scene" else "order_job_"
+        if (not job_id.startswith(prefix) or not _REQUEST_ID.fullmatch(job_id[len(prefix):])
+                or operation not in ("", "result")):
+            raise BridgeError(400, "invalid_job_id", f"{kind} job identifier was invalid")
         with self._cache_lock:
-            record = self._order_jobs.get(job_id)
-            if record is None:
-                raise BridgeError(404, "unknown_job", "order job was not found")
-            return self._public_order_job(record)
+            item = self._jobs.get(job_id)
+            if item is None:
+                raise BridgeError(404, "unknown_job", f"{kind} job was not found")
+            status = dict(item[1])
+        if not operation:
+            return BridgeResponse(200, status)
 
-    def _order_job_result(self, job_id: str) -> dict[str, Any]:
-        if not re.fullmatch(r"order_job_[A-Za-z0-9][A-Za-z0-9._-]{0,63}", job_id):
-            raise BridgeError(400, "invalid_job_id", "order job identifier was invalid")
-        with self._cache_lock:
-            record = self._order_jobs.get(job_id)
-            if record is None:
-                raise BridgeError(404, "unknown_job", "order job was not found")
-            if record["status"] != "ready":
-                if record["status"] == "failed":
-                    return {
-                        "_http_status": 503,
-                        "protocol_version": PROTOCOL_VERSION,
-                        "request_id": record["request_id"],
-                        "job_id": job_id,
-                        "status": "failed",
-                        "error": record["error"],
-                    }
-                return {
-                    "_http_status": 202,
-                    "protocol_version": PROTOCOL_VERSION,
-                    "request_id": record["request_id"],
-                    "job_id": job_id,
-                    "status": record["status"],
-                }
-            return dict(record["result"])
+        # GameMaker consumes the original synchronous envelope once ready.
+        envelope = {"protocol_version": PROTOCOL_VERSION, "request_id": status["request_id"]}
+        if status["status"] == "ready":
+            if kind == "scene":
+                return BridgeResponse(200, {**envelope, "scene": status["scene"]})
+            return BridgeResponse(200, dict(status["result"]))
+        pending = {**envelope, "job_id": job_id, "status": status["status"]}
+        if status["status"] == "failed":
+            return BridgeResponse(503, {**pending, "error": status["error"]})
+        return BridgeResponse(202, pending)
 
     def _ack_scene(self, request: dict[str, Any]) -> dict[str, Any]:
         _require_fields(
@@ -1056,29 +859,7 @@ class BridgeApplication:
             )
 
     def _resolve_order(self, request: dict[str, Any]) -> dict[str, Any]:
-        _require_fields(
-            request,
-            {
-                "protocol_version",
-                "request_id",
-                "client_session_id",
-                "scene_id",
-                "order_id",
-                "drink",
-            },
-        )
-        request_id = _require_request_id(request["request_id"])
-        _require_request_id(request["client_session_id"])
-        _require_request_id(request["scene_id"])
-        _require_request_id(request["order_id"])
-        if request["protocol_version"] != PROTOCOL_VERSION:
-            raise BridgeError(
-                409, "protocol_mismatch", "client protocol version was not supported"
-            )
-        if not isinstance(request["drink"], dict):
-            raise BridgeError(400, "invalid_drink", "drink must be a JSON object")
-        if self._order_handler is None:
-            raise BridgeError(404, "unknown_order", "order resolution was not enabled")
+        request_id = self._validate_order_request(request)
         with self._cache_lock:
             prior = self._order_requests.get(request_id)
             if prior is not None:
