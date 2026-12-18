@@ -717,18 +717,15 @@ class WorldStore:
         row = self._conn.execute(
             "SELECT * FROM story_branch_commits WHERE order_id = ?", (order_id,)
         ).fetchone()
-        if row is None:
-            return None
-        return {
-            "day_index": int(row["day_index"]),
-            "generation_version": str(row["generation_version"]),
-            "order_id": str(row["order_id"]),
-            "arrival_node_id": str(row["arrival_node_id"]),
-            "result_node_id": str(row["result_node_id"]),
-            "category": str(row["category"]),
-            "service_event_id": int(row["service_event_id"]),
-            "income_delta": int(row["income_delta"]),
-        }
+        return dict(row) if row is not None else None
+
+    def get_story_result_commit(self, day: int, version: str, node_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """SELECT * FROM story_branch_commits
+               WHERE day_index = ? AND generation_version = ? AND result_node_id = ?""",
+            (day, version, node_id),
+        ).fetchone()
+        return dict(row) if row is not None else None
 
     def record_story_branch_commit(
         self,
@@ -777,16 +774,8 @@ class WorldStore:
                 raise ValueError("daily story progress was missing for branch commit")
 
     def list_story_branch_commits(self) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            "SELECT order_id FROM story_branch_commits ORDER BY service_event_id"
-        ).fetchall()
-        commits: list[dict[str, Any]] = []
-        for row in rows:
-            commit = self.get_story_branch_commit(str(row["order_id"]))
-            if commit is None:
-                raise RuntimeError("story branch commit disappeared while listing")
-            commits.append(commit)
-        return commits
+        rows = self._conn.execute("SELECT * FROM story_branch_commits ORDER BY service_event_id")
+        return [dict(row) for row in rows]
 
     def add_agent(self, agent: AgentState) -> None:
         with self._write_scope():

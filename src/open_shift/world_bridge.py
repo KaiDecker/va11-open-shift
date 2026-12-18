@@ -1726,51 +1726,6 @@ class WorldSceneService:
                     )
                 self._generation_cancel_reports.add(day_index)
 
-    @staticmethod
-    def _persist_ambient_request(
-        store: WorldStore,
-        request: Mapping[str, Any],
-        scene: ScenePackage,
-    ) -> ScenePackage:
-        request_id = str(request["request_id"])
-        request_json = json.dumps(
-            dict(request), separators=(",", ":"), sort_keys=True
-        )
-        meta_key = f"bridge_open:{request_id}"
-        prior = store.get_meta(meta_key)
-        if prior is not None:
-            record = json.loads(prior)
-            if record.get("request") != request_json:
-                raise BridgeError(
-                    409,
-                    "request_id_conflict",
-                    "request_id was already used with different content",
-                )
-            persisted_scene = record.get("scene")
-            if isinstance(persisted_scene, dict):
-                return ScenePackage.from_dict(persisted_scene)
-        with store.transaction():
-            store.set_meta(
-                meta_key,
-                json.dumps(
-                    {"dialogue_version": 3, "request": request_json, "scene": scene.to_dict()},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                    sort_keys=True,
-                ),
-            )
-            store.set_meta(f"bridge_scene:{scene.scene_id}", "ambient")
-            store.set_meta(
-                f"bridge_scene_payload:{scene.scene_id}",
-                json.dumps(
-                    scene.to_dict(),
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                    sort_keys=True,
-                ),
-            )
-        return scene
-
     def _pre_opening_scene(self, store: WorldStore, day_index: int) -> ScenePackage:
         pre_opening_key = self._materialized_scene_key(f"pre_opening_day_{day_index}")
         pre_opening_payload = store.get_meta(pre_opening_key)
@@ -1823,253 +1778,173 @@ class WorldSceneService:
             )
         return pre_opening
 
-    def _open_daily_story_scene(
-        self, request: Mapping[str, Any]
+    def _pending_interlude(
+        self, store: WorldStore, day_index: int, progress: Mapping[str, Any] | None,
+    ) -> ScenePackage | None:
+        # Clear stale client hand-off markers before any opening gate can
+        # return a scene. Older acceptance databases may retain this flag
+        # even though the cursor is not at customer three anymore.
+        break_pending_key = f"break_pending_day_{day_index}"
+        break_pending = store.get_meta(break_pending_key) == "1"
+        expected_break_node = f"day_{day_index}_customer_3_arrival"
+        if break_pending and (
+            progress is None
+            or progress["status"] != "active"
+            or progress["current_node_id"] != expected_break_node
+        ):
+            store.set_meta(break_pending_key, "0")
+            emit_timing(
+                "daily_flow_gate",
+                day=day_index,
+                gate="break_stale_cleared",
+                current_node_id=(
+                    progress["current_node_id"] if progress is not None else None
+                ),
+            )
+            break_pending = False
+        for kind in ("opening", "doorbell"):
+            scene = self._ambient_scene(day_index, kind)
+            if store.get_meta(f"bridge_ack:{scene.scene_id}") is None:
+                return scene
+        # A mode change must not play the same opening twice.
+        if all(store.get_meta(f"bridge_ack:pre_opening_day_{day_index}{suffix}") is None
+               for suffix in ("", "_local")):
+            emit_timing("daily_flow_gate", day=day_index, gate="pre_opening")
+            return self._pre_opening_scene(store, day_index)
+        for kind in ("music_selection", "break"):
+            if kind == "break" and not break_pending:
+                continue
+            scene = self._daily_interlude_scene(day_index, kind)
+            if store.get_meta(f"bridge_ack:{scene.scene_id}") is None:
+                emit_timing("daily_flow_gate", day=day_index, gate=kind)
+                return scene
+        if progress is None:
+            raise ValueError("daily story progress was missing")
+        if progress["status"] == "completed":
+            closing = self._ambient_scene(day_index, "closing")
+            if store.get_meta(f"bridge_ack:{closing.scene_id}") is None:
+                return closing
+            income = int(store.get_meta("player_shift_income", "0") or 0)
+            return self._settlement_scene(day_index, income)
+        return None
+
+    def _arrival_scene(
+        self, store: WorldStore, day: int, event_id: int, draft: ScenePackage,
     ) -> ScenePackage:
-        with WorldStore(self.db_path) as day_store:
-            day_index = int(day_store.get_meta("current_story_day", "1") or 1)
-        self.prepare_daily_story_skeleton(day_index)
-        request_id = str(request["request_id"])
-        request_json = json.dumps(
-            dict(request), separators=(",", ":"), sort_keys=True
+        """Only the selected arrival may request fresh provider dialogue."""
+        event = self._augment_event_with_public_context(
+            self._find_event(store, event_id), self._public_world_event_for_day(store, day)
         )
+        names = {agent.agent_id: agent.display_name for agent in store.list_agents()}
+        try:
+            engine = None if self.experience_mode == "local" else self._engine(store, self.provider_factory())
+            generated = self._dialogue.arrival(
+                event, names, store.current_tick, engine,
+                scene_id=draft.scene_id, order=draft.order,
+                validation_fallback_reporter=lambda reason: self._record_scene_validation_fallback(
+                    store, scene_id=draft.scene_id, source_event_id=event_id, story_day=day, reason=reason,
+                ),
+            )
+        except Exception as exc:
+            if self.experience_mode == "local" or not self.allow_provider_fallback:
+                raise
+            self._report_error("arrival dialogue provider fallback", exc)
+            store.append_event(
+                store.current_tick, "dialogue_provider_fallback", event.get("actor_id"), event.get("target_id"),
+                {"error_type": type(exc).__name__, "source_event_id": event_id,
+                 "story_day": day, "scene_id": draft.scene_id},
+            )
+            generated = scene_dialogue.fallback_scene(
+                event, names, store.current_tick, scene_id=draft.scene_id, order=draft.order,
+            )
+        if generated.order is None or draft.order is None:
+            raise ValueError("generated arrival did not contain an order")
+        return generated
+
+    def _playable_scene(
+        self, store: WorldStore, graph: DailyStoryGraph, node: StoryGraphNode,
+    ) -> tuple[ScenePackage, int | str]:
+        draft = node.scene
+        if draft is None:
+            raise ValueError("daily story cursor did not reference a playable scene")
+        if node.kind is StoryNodeKind.INTERLUDE:
+            return draft, "ambient"
+        key = self._materialized_scene_key(draft.scene_id)
+        cached = store.get_meta(key)
+        if node.kind is StoryNodeKind.ARRIVAL_ORDER:
+            event_id = graph.source_event_id(node)
+            if cached is not None:
+                return ScenePackage.from_dict(json.loads(cached)), event_id
+            scene = self._arrival_scene(store, graph.day_index, event_id, draft)
+            store.set_meta(key, json.dumps(scene.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True))
+            return scene, event_id
+
+        if node.kind is not StoryNodeKind.RESULT_DIALOGUE:
+            raise ValueError("daily story cursor did not reference a playable scene")
+        commit = store.get_story_result_commit(graph.day_index, graph.generation_version, node.node_id)
+        if commit is None:
+            raise ValueError("daily result node had no committed branch")
+        event_id = commit["service_event_id"]
+        if cached is not None:
+            return ScenePackage.from_dict(json.loads(cached)), event_id
+        # Result drafts describe hypothetical drinks. Replay what was actually
+        # served, or restate that outcome if the player switched modes.
+        order_id = commit["order_id"]
+        receipt = json.loads(store.get_meta(f"bridge_order:{order_id}") or "{}")
+        if receipt.get("scene") and order_id.endswith("_local") == (self.experience_mode == "local"):
+            return ScenePackage.from_dict(receipt["scene"]), event_id
+        served = self._find_event(store, event_id)["payload"]
+        scene = self._dialogue.feedback(
+            DrinkOrder.from_dict(served["order"]), ServiceResult.from_dict(served["result"]),
+            event_id, draft.scene_id, node.topic,
+        )
+        return scene, event_id
+
+    def _open_daily_story_scene(self, request: Mapping[str, Any]) -> ScenePackage:
+        with WorldStore(self.db_path) as day_store:
+            day = int(day_store.get_meta("current_story_day", "1") or 1)
+        self.prepare_daily_story_skeleton(day)
+        key = f"bridge_open:{request['request_id']}"
+        request_json = json.dumps(dict(request), separators=(",", ":"), sort_keys=True)
+        version = self._story_graph_version()
         with self._lock, WorldStore(self.db_path) as store:
             self._release_legacy_save_gate(store)
             self._ensure_scheduled_public_event(store)
-            graph_record = store.get_daily_story_graph(
-                day_index, self._story_graph_version()
-            )
-            if graph_record is None or graph_record["status"] != "ready":
-                raise BridgeError(
-                    503,
-                    "story_skeleton_unavailable",
-                    "the local story skeleton could not be prepared",
-                )
-            raw_graph = graph_record["graph"]
-            if not isinstance(raw_graph, Mapping):
-                raise ValueError("ready daily story graph payload was invalid")
-            graph = DailyStoryGraph.from_dict(raw_graph)
-            # Clear stale client hand-off markers before any opening gate can
-            # return a scene. Older acceptance databases may retain this flag
-            # even though the cursor is not at customer three anymore.
-            break_pending_key = f"break_pending_day_{day_index}"
-            break_pending = store.get_meta(break_pending_key) == "1"
-            progress = store.get_daily_story_progress(
-                day_index, self._story_graph_version()
-            )
-            expected_break_node = f"day_{day_index}_customer_3_arrival"
-            if break_pending and (
-                progress is None
-                or progress["status"] != "active"
-                or progress["current_node_id"] != expected_break_node
-            ):
-                store.set_meta(break_pending_key, "0")
-                emit_timing(
-                    "daily_flow_gate",
-                    day=day_index,
-                    gate="break_stale_cleared",
-                    current_node_id=(
-                        progress["current_node_id"] if progress is not None else None
-                    ),
-                )
-                break_pending = False
-            opening = self._ambient_scene(day_index, "opening")
-            if store.get_meta(f"bridge_ack:{opening.scene_id}") is None:
-                return self._persist_ambient_request(store, request, opening)
-            doorbell = self._ambient_scene(day_index, "doorbell")
-            if store.get_meta(f"bridge_ack:{doorbell.scene_id}") is None:
-                return self._persist_ambient_request(store, request, doorbell)
-            # Local and Agent openings have distinct scene IDs but share
-            # the same one-time gate, including after a mid-shift switch.
-            if all(
-                store.get_meta(f"bridge_ack:pre_opening_day_{day_index}{suffix}") is None
-                for suffix in ("", "_local")
-            ):
-                pre_opening = self._pre_opening_scene(store, day_index)
-                emit_timing("daily_flow_gate", day=day_index, gate="pre_opening")
-                return self._persist_ambient_request(store, request, pre_opening)
-            music_selection = self._daily_interlude_scene(day_index, "music_selection")
-            if store.get_meta(f"bridge_ack:{music_selection.scene_id}") is None:
-                emit_timing("daily_flow_gate", day=day_index, gate="music_selection")
-                return self._persist_ambient_request(store, request, music_selection)
-            break_scene = self._daily_interlude_scene(day_index, "break")
-            if break_pending:
-                if store.get_meta(f"bridge_ack:{break_scene.scene_id}") is None:
-                    emit_timing("daily_flow_gate", day=day_index, gate="break")
-                    return self._persist_ambient_request(store, request, break_scene)
-            meta_key = f"bridge_open:{request_id}"
-            prior = store.get_meta(meta_key)
+            prior = store.get_meta(key)
             if prior is not None:
                 record = json.loads(prior)
                 if record.get("request") != request_json:
-                    raise BridgeError(
-                        409,
-                        "request_id_conflict",
-                        "request_id was already used with different content",
-                    )
-                persisted_scene = record.get("scene")
-                if isinstance(persisted_scene, dict):
-                    return ScenePackage.from_dict(persisted_scene)
+                    raise BridgeError(409, "request_id_conflict", "request_id was already used with different content")
+                if isinstance(record.get("scene"), dict):
+                    return ScenePackage.from_dict(record["scene"])
 
-            progress = store.get_daily_story_progress(
-                day_index, self._story_graph_version()
-            )
-            if progress is None:
-                raise ValueError("daily story progress was missing")
-            if progress["status"] == "completed":
-                closing = self._ambient_scene(day_index, "closing")
-                if store.get_meta(f"bridge_ack:{closing.scene_id}") is None:
-                    return self._persist_ambient_request(store, request, closing)
-                income = int(store.get_meta("player_shift_income", "0") or 0)
-                return self._persist_ambient_request(
-                    store, request, self._settlement_scene(day_index, income)
-                )
-            node = graph.node(str(progress["current_node_id"]))
-            if node.kind not in {
-                StoryNodeKind.INTERLUDE,
-                StoryNodeKind.ARRIVAL_ORDER,
-                StoryNodeKind.RESULT_DIALOGUE,
-            } or node.scene is None:
-                raise ValueError("daily story cursor did not reference a playable scene")
-            if node.kind in {StoryNodeKind.ARRIVAL_ORDER, StoryNodeKind.RESULT_DIALOGUE}:
-                if node.kind is StoryNodeKind.ARRIVAL_ORDER:
-                    source_event_id = graph.source_event_id(node)
-                else:
-                    commit = next(
-                        (
-                            item
-                            for item in store.list_story_branch_commits()
-                            if item["result_node_id"] == node.node_id
-                        ),
-                        None,
-                    )
-                    if commit is None:
-                        raise ValueError("daily result node had no committed branch")
-                    source_event_id = int(commit["service_event_id"])
-            else:
-                source_event_id = 0
-            scene = node.scene
-            materialized_key = self._materialized_scene_key(scene.scene_id)
-            materialized_payload = store.get_meta(materialized_key)
-            if materialized_payload is not None:
-                persisted_materialized = json.loads(materialized_payload)
-                if isinstance(persisted_materialized, dict):
-                    scene = ScenePackage.from_dict(persisted_materialized)
-            elif node.kind is StoryNodeKind.RESULT_DIALOGUE:
-                # A draft contains a hypothetical drink. On resume, replay the
-                # served drink or rephrase its outcome in the selected mode.
-                receipt = json.loads(store.get_meta(f"bridge_order:{commit['order_id']}") or "{}")
-                if receipt.get("scene") and commit["order_id"].endswith("_local") == (self.experience_mode == "local"):
-                    scene = ScenePackage.from_dict(receipt["scene"])
-                else:
-                    served = self._find_event(store, source_event_id)["payload"]
-                    order = DrinkOrder.from_dict(served["order"])
-                    result = ServiceResult.from_dict(served["result"])
-                    scene = self._dialogue.feedback(order, result, source_event_id, scene.scene_id, node.topic)
-            elif node.kind is StoryNodeKind.ARRIVAL_ORDER:
-                # The skeleton contains the authoritative order and node IDs;
-                # only the selected arrival dialogue is sent to the provider.
-                event = self._find_event(store, source_event_id)
-                event = self._augment_event_with_public_context(
-                    event, self._public_world_event_for_day(store, day_index)
-                )
-                names = {
-                    agent.agent_id: agent.display_name
-                    for agent in store.list_agents()
-                }
-                if self.experience_mode == "local":
-                    generated = self._dialogue.arrival(
-                        event,
-                        names,
-                        store.current_tick,
-                        None,
-                        scene_id=scene.scene_id, order=node.scene.order,
-                    )
-                else:
-                    try:
-                        provider = self.provider_factory()
-                        generated = self._dialogue.arrival(
-                            event,
-                            names,
-                            store.current_tick,
-                            self._engine(store, provider),
-                            scene_id=scene.scene_id, order=node.scene.order,
-                            validation_fallback_reporter=lambda reason: self._record_scene_validation_fallback(
-                                store,
-                                scene_id=scene.scene_id,
-                                source_event_id=source_event_id,
-                                story_day=day_index,
-                                reason=reason,
-                            ),
-                        )
-                    except Exception as exc:
-                        if not self.allow_provider_fallback:
-                            raise
-                        self._report_error("arrival dialogue provider fallback", exc)
-                        store.append_event(
-                            store.current_tick,
-                            "dialogue_provider_fallback",
-                            event.get("actor_id"),
-                            event.get("target_id"),
-                            {
-                                "error_type": type(exc).__name__,
-                                "source_event_id": source_event_id,
-                                "story_day": day_index,
-                                "scene_id": scene.scene_id,
-                            },
-                        )
-                        generated = scene_dialogue.fallback_scene(
-                            event,
-                            names,
-                            store.current_tick,
-                            scene_id=scene.scene_id, order=node.scene.order,
-                            perspective=narrative.perspective_for_event(event, names, store.current_tick),
-                        )
-                if generated.order is None or node.scene.order is None:
-                    raise ValueError("generated arrival did not contain an order")
-                scene = generated
-                store.set_meta(
-                    materialized_key,
-                    json.dumps(scene.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True),
-                )
-            record = {
-                "dialogue_version": 3,
-                "request": request_json,
-                "scene": scene.to_dict(),
-                "story_day": day_index,
-                "story_node_id": node.node_id,
-            }
+            graph = self._ready_graph(store.get_daily_story_graph(day, version))
+            if graph is None:
+                raise BridgeError(503, "story_skeleton_unavailable", "the local story skeleton could not be prepared")
+            progress = store.get_daily_story_progress(day, version)
+            scene = self._pending_interlude(store, day, progress)
+            source: int | str = "ambient"
+            record = {"dialogue_version": 3, "request": request_json}
+            if scene is None:
+                assert progress is not None
+                node = graph.node(str(progress["current_node_id"]))
+                scene, source = self._playable_scene(store, graph, node)
+                record.update(story_day=day, story_node_id=node.node_id)
+
+            payload = scene.to_dict()
+            record["scene"] = payload
             with store.transaction():
-                store.set_meta(
-                    meta_key,
-                    json.dumps(
-                        record,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
-                store.set_meta(
-                    f"bridge_scene:{scene.scene_id}",
-                    "ambient" if node.kind is StoryNodeKind.INTERLUDE else source_event_id,
-                )
+                store.set_meta(key, json.dumps(record, ensure_ascii=False, separators=(",", ":"), sort_keys=True))
+                store.set_meta(f"bridge_scene:{scene.scene_id}", source)
                 store.set_meta(
                     f"bridge_scene_payload:{scene.scene_id}",
-                    json.dumps(
-                        scene.to_dict(),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
                 )
-                store.set_meta(
-                    f"story_scene_node:{scene.scene_id}",
-                    json.dumps(
-                        {"day_index": day_index, "node_id": node.node_id},
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
+                if "story_node_id" in record:
+                    store.set_meta(
+                        f"story_scene_node:{scene.scene_id}",
+                        json.dumps({"day_index": day, "node_id": record["story_node_id"]}, separators=(",", ":")),
+                    )
             return scene
 
     def scene_speaker_hint(self, request: Mapping[str, Any]) -> str | None:
