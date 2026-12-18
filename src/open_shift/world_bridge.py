@@ -35,6 +35,7 @@ from .drinks import (
     DrinkSubmission,
     ServiceCategory,
     ServiceResult,
+    daily_order_for_customer,
     evaluate_service,
     order_for_customer,
     service_income,
@@ -1388,6 +1389,7 @@ class WorldSceneService:
     ) -> DailyStoryGraph:
         """Build the same cursor and orders with or without generated dialogue."""
         nodes: list[StoryGraphNode] = []
+        used_flavors: set[str] = set()
         public_event = self._public_world_event_for_day(store, day_index)
         for index, event in enumerate(events, start=1):
             event = self._augment_event_with_public_context(event, public_event)
@@ -1407,12 +1409,16 @@ class WorldSceneService:
             )
             perspective = self._perspective_for_event(event, display_names, source_tick)
             topic = perspective.event_topic
+            customer = self._customer(self._participants(event))
+            order = daily_order_for_customer(customer, int(event["event_id"]), day_index, used_flavors)
+            used_flavors.add(order.preference_tags[0])
             arrival_scene = self._generated_scene(
                 event,
                 display_names,
                 source_tick,
                 engine,
                 scene_id=f"{prefix}_order",
+                order=order,
                 shift_phase=shift_phase,
             )
             order = arrival_scene.order
@@ -1639,64 +1645,89 @@ class WorldSceneService:
 
     @staticmethod
     def _local_flavor(order: DrinkOrder) -> str:
-        labels = {
-            "sweet": "甜",
-            "bitter": "苦",
-            "sour": "酸",
-            "spicy": "辣",
-            "bubbly": "带气泡",
-        }
-        return labels.get(order.preference_tags[0], "清爽")
+        return {
+            "sweet": "甜的", "bitter": "苦的", "sour": "酸的",
+            "spicy": "辣的", "bubbly": "带气泡的",
+        }.get(order.preference_tags[0], "清爽的")
 
     @classmethod
     def _local_order(cls, order: DrinkOrder) -> DrinkOrder:
-        """Reduce a local-mode order to the taste request shown to players."""
+        """Only grade the taste and alcohol requirement the customer states."""
+        taste = cls._local_flavor(order)
+        request = {
+            "alma": f"Jill，来杯{taste}。",
+            "sei": f"能给我调杯{taste}吗？",
+            "dorothy": f"今晚想换个口味。来杯{taste}吧！",
+            "stella": f"麻烦你，来一杯{taste}。",
+            "dana": f"给我来杯{taste}，Jill。",
+        }[order.customer_id]
+        alcohol = {
+            AlcoholRequirement.REQUIRED: "要有酒精。",
+            AlcoholRequirement.FORBIDDEN: "别加酒精。",
+            AlcoholRequirement.ANY: "酒精随你。",
+        }[order.alcohol_requirement]
+        return replace(order, display_text=request + alcohol, preference_tags=order.preference_tags[:1])
 
-        return replace(order, display_text=f"Jill，来杯{cls._local_flavor(order)}的。")
-
-    @classmethod
+    @staticmethod
     def _local_arrival_scene(
-        cls, order: DrinkOrder, *, scene_id: str | None = None
+        order: DrinkOrder, *, scene_id: str | None = None
     ) -> ScenePackage:
-        flavor = cls._local_flavor(order)
-        scene = ScenePackage(
+        reply = {
+            "alma": "今天不用我猜了？好。",
+            "sei": "没问题。坐吧。",
+            "dorothy": "好，给你挑一杯。",
+            "stella": "好的，稍等。",
+            "dana": "行。老板也得排队。",
+        }[order.customer_id]
+        return ScenePackage(
             scene_id or f"local_order_{order.order_id}",
             (
-                SceneLine("local_order_1", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral", f"来杯{flavor}的。"),
-                SceneLine("local_order_2", "jill", None, "neutral", f"{flavor}味，收到。"),
-                SceneLine("local_order_3", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral", "今天就想喝这个味道。"),
-                SceneLine("local_order_4", "jill", None, "neutral", "马上。"),
-                SceneLine("local_order_5", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral", order.display_text),
-                SceneLine("local_order_6", "jill", None, "neutral", "稍等，马上好。"),
+                SceneLine("local_order_1", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral", order.display_text),
+                SceneLine("local_order_2", "jill", None, "neutral", reply),
             ),
             order=order,
         )
-        return cls._validate_dialogue_scene_flow(
-            scene, scene_type="arrival_order", customer_id=order.customer_id
-        )
+
+    @classmethod
+    def _wrong_drink_line(cls, order: DrinkOrder, result: ServiceResult) -> str:
+        if result.beverage_id == "failed":
+            return "Jill，这杯喝起来有点怪。配方弄混了吗？"
+        if order.alcohol_requirement is AlcoholRequirement.REQUIRED and not result.alcoholic:
+            return "这杯没加酒精吧？我想喝的是带酒精的。"
+        if order.alcohol_requirement is AlcoholRequirement.FORBIDDEN and result.alcoholic:
+            return "这杯有酒精？我今天不能喝酒。"
+        return f"咦？我刚才要的是{cls._local_flavor(order)}呀。"
 
     @classmethod
     def _local_reaction_scene(
         cls, order: DrinkOrder, result: ServiceResult, service_event_id: int, *, scene_id: str | None = None
     ) -> ScenePackage:
-        flavor = cls._local_flavor(order)
-        opening = {
-            ServiceCategory.EXACT: f"{flavor}味刚好。",
-            ServiceCategory.ACCEPTABLE: "味道还行，下次再试试别的。",
-            ServiceCategory.WRONG: "这个味道不对。",
-            ServiceCategory.SPECIAL: f"这杯{flavor}味很足。",
-        }[result.category]
-        scene = ScenePackage(
+        customer = order.customer_id
+        if result.category is ServiceCategory.WRONG:
+            opening = cls._wrong_drink_line(order, result)
+            reply = "抱歉，这杯不收钱。"
+            goodbye = "我先走了。下次再来吧。"
+        else:
+            opening = {
+                ServiceCategory.EXACT: f"{result.beverage_name}！正想喝这个。",
+                ServiceCategory.ACCEPTABLE: f"嗯，{result.beverage_name}。这个味道就对了。",
+                ServiceCategory.SPECIAL: f"这么大一杯{result.beverage_name}？够我慢慢喝了。",
+            }[result.category]
+            reply, goodbye = {
+                "alma": ("我还记得你的口味。", "我先走了，回头见，Jill。"),
+                "sei": ("慢点喝。", "我先走了，谢谢你留的位子。"),
+                "dorothy": ("这回选对了。", "我先走了。下回再给我个惊喜！"),
+                "stella": ("合口味就好。", "我先走了。晚安，Jill。"),
+                "dana": ("记你账上？", "我先走了。钱在杯子底下。"),
+            }[customer]
+        portrait = SPEAKER_PORTRAITS[customer]
+        return ScenePackage(
             scene_id or f"local_order_result_{service_event_id}",
             (
-                SceneLine("local_result_1", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral", opening),
-                SceneLine("local_result_2", "jill", None, "neutral", "收到。"),
-                SceneLine("local_result_3", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral", "谢谢。"),
-                SceneLine("local_result_4", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral", "我先走了。"),
+                SceneLine("local_result_1", customer, portrait, "neutral", opening),
+                SceneLine("local_result_2", "jill", None, "neutral", reply),
+                SceneLine("local_result_3", customer, portrait, "neutral", goodbye),
             ),
-        )
-        return cls._validate_dialogue_scene_flow(
-            scene, scene_type="service_reaction", customer_id=order.customer_id
         )
 
     @staticmethod
@@ -2018,6 +2049,7 @@ class WorldSceneService:
         display_names: Mapping[str, str],
         current_tick: int,
         *,
+        order: DrinkOrder | None = None,
         scene_id: str | None = None,
         event_topic: str | None = None,
         perspective: NarrativePerspective | None = None,
@@ -2025,7 +2057,7 @@ class WorldSceneService:
         event_id = int(event["event_id"])
         participants = WorldSceneService._participants(event)
         customer = WorldSceneService._customer(participants)
-        order = order_for_customer(customer, event_id)
+        order = order or order_for_customer(customer, event_id)
         perspective = perspective or (
             WorldSceneService._perspective_for_event(event, display_names, current_tick)
             if event_topic is None
@@ -2096,6 +2128,7 @@ class WorldSceneService:
         current_tick: int,
         engine: SimulationEngine | None,
         *,
+        order: DrinkOrder | None = None,
         scene_id: str | None = None,
         shift_phase: str = "first_half",
         validation_fallback_reporter: Callable[[str], None] | None = None,
@@ -2104,7 +2137,7 @@ class WorldSceneService:
             event_id = int(event["event_id"])
             customer = self._customer(self._participants(event))
             return self._local_arrival_scene(
-                self._local_order(order_for_customer(customer, event_id)),
+                self._local_order(order or order_for_customer(customer, event_id)),
                 scene_id=scene_id,
             )
         provider = engine.provider if engine is not None else None
@@ -2117,6 +2150,7 @@ class WorldSceneService:
                 display_names,
                 current_tick,
                 scene_id=scene_id,
+                order=order,
                 perspective=perspective,
             )
 
@@ -2124,7 +2158,7 @@ class WorldSceneService:
         scene_id = scene_id or f"world_event_{event_id}"
         participants = self._participants(event)
         customer = self._customer(participants)
-        order = order_for_customer(customer, event_id)
+        order = order or order_for_customer(customer, event_id)
         public_participants = tuple(dict.fromkeys((*participants, "jill")))
         # In the original scripts the order is a pause inside a longer
         # conversation. Keep the generated scene to six short beats so the
@@ -2220,6 +2254,7 @@ class WorldSceneService:
                 display_names,
                 current_tick,
                 scene_id=scene_id,
+                order=order,
                 perspective=perspective,
             )
         return generated
@@ -2282,13 +2317,13 @@ class WorldSceneService:
         opening = {
             ServiceCategory.EXACT: f"这杯{result.beverage_name}正合适。",
             ServiceCategory.ACCEPTABLE: f"{result.beverage_name}？和我点的不一样，不过可以试试。",
-            ServiceCategory.WRONG: "这个味道不对。你是不是拿错杯子了？",
+            ServiceCategory.WRONG: WorldSceneService._wrong_drink_line(order, result),
             ServiceCategory.SPECIAL: f"加大杯的{result.beverage_name}？今天这么大方？",
         }[result.category]
         jill_prefix = {
             ServiceCategory.EXACT: "那就好。",
             ServiceCategory.ACCEPTABLE: "先喝一口。",
-            ServiceCategory.WRONG: "是我失手了，下一杯我重做。",
+            ServiceCategory.WRONG: "抱歉，这杯不收钱。",
             ServiceCategory.SPECIAL: "杯子大了。",
         }[result.category]
         jill_line = f"{jill_prefix}{decision}"
@@ -2634,24 +2669,28 @@ class WorldSceneService:
             )
         ]
         has_character_canon = bool(character_events)
-        if has_character_canon and story_day is not None:
-            # Three customers fit in one vanilla shift. Rotate the five seed
-            # characters across days so every arc can reach the bar while the
-            # order remains deterministic and replayable.
+        if story_day is not None and (has_character_canon or story_day > 1):
+            # Prefer today's arcs. Once they end, rotate the available
+            # customers and use their latest narrative event.
             by_customer: dict[str, dict[str, Any]] = {}
-            for event in character_events:
-                customer = WorldSceneService._customer(
-                    WorldSceneService._participants(event)
-                )
+            for event in reversed(events):
+                if event["event_type"] not in _NARRATIVE_EVENT_TYPES:
+                    continue
+                payload = event.get("payload")
+                if isinstance(payload, Mapping) and int(payload.get("stage_day", 0)) > story_day:
+                    continue
+                customer = WorldSceneService._customer(WorldSceneService._participants(event))
                 by_customer.setdefault(customer, event)
-            rotation = ("alma", "sei", "dorothy", "stella", "dana")
-            start = ((story_day - 1) * 2) % len(rotation)
-            character_events = [
-                by_customer[customer]
-                for offset in range(len(rotation))
-                if (customer := rotation[(start + offset) % len(rotation)])
-                in by_customer
-            ]
+            today = {}
+            for event in character_events:
+                customer = WorldSceneService._customer(WorldSceneService._participants(event))
+                today.setdefault(customer, event)
+            rotation = ("alma", "sei", "dorothy", "stella")
+            start = (story_day - 1) % len(rotation)
+            seats = rotation[start:] + rotation[:start]
+            selected = [today[c] for c in seats if c in today]
+            selected.extend(by_customer[c] for c in seats if c not in today and c in by_customer)
+            return tuple(selected[:MAX_DAILY_CUSTOMERS])
         ordered = [
             *character_events,
             *reversed(events),
@@ -3558,6 +3597,17 @@ class WorldSceneService:
                 persisted_materialized = json.loads(materialized_payload)
                 if isinstance(persisted_materialized, dict):
                     scene = ScenePackage.from_dict(persisted_materialized)
+            elif node.kind is StoryNodeKind.RESULT_DIALOGUE:
+                # A draft contains a hypothetical drink. On resume, replay the
+                # served drink or rephrase its outcome in the selected mode.
+                receipt = json.loads(store.get_meta(f"bridge_order:{commit['order_id']}") or "{}")
+                if receipt.get("scene") and commit["order_id"].endswith("_local") == (self.experience_mode == "local"):
+                    scene = ScenePackage.from_dict(receipt["scene"])
+                else:
+                    served = self._find_event(store, source_event_id)["payload"]
+                    order = DrinkOrder.from_dict(served["order"])
+                    result = ServiceResult.from_dict(served["result"])
+                    scene = self._service_feedback(order, result, source_event_id, scene.scene_id, node.topic)
             elif node.kind is StoryNodeKind.ARRIVAL_ORDER:
                 # The skeleton contains the authoritative order and node IDs;
                 # only the selected arrival dialogue is sent to the provider.
@@ -3575,7 +3625,7 @@ class WorldSceneService:
                         names,
                         store.current_tick,
                         None,
-                        scene_id=scene.scene_id,
+                        scene_id=scene.scene_id, order=node.scene.order,
                     )
                 else:
                     try:
@@ -3585,7 +3635,7 @@ class WorldSceneService:
                             names,
                             store.current_tick,
                             self._engine(store, provider),
-                            scene_id=scene.scene_id,
+                            scene_id=scene.scene_id, order=node.scene.order,
                             validation_fallback_reporter=lambda reason: self._record_scene_validation_fallback(
                                 store,
                                 scene_id=scene.scene_id,
@@ -3614,12 +3664,12 @@ class WorldSceneService:
                             event,
                             names,
                             store.current_tick,
-                            scene_id=scene.scene_id,
+                            scene_id=scene.scene_id, order=node.scene.order,
                             perspective=self._perspective_for_event(event, names, store.current_tick),
                         )
                 if generated.order is None or node.scene.order is None:
                     raise ValueError("generated arrival did not contain an order")
-                scene = replace(generated, order=replace(generated.order, order_id=node.scene.order.order_id))
+                scene = generated
                 store.set_meta(
                     materialized_key,
                     json.dumps(scene.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True),
@@ -3827,6 +3877,14 @@ class WorldSceneService:
                 )
             return scene
 
+    def _service_feedback(
+        self, order: DrinkOrder, result: ServiceResult, event_id: int,
+        scene_id: str, topic: str,
+    ) -> ScenePackage:
+        if self.experience_mode == "local":
+            return self._local_reaction_scene(order, result, event_id, scene_id=scene_id)
+        return self._fallback_reaction(order, result, event_id, scene_id=scene_id, event_topic=topic)
+
     def _resolve_daily_story_order(
         self,
         store: WorldStore,
@@ -3888,7 +3946,6 @@ class WorldSceneService:
                 result_node = self._story_node(graph, result_node_id)
                 if result_node.scene is None:
                     raise ValueError("selected daily result branch had no scene")
-                fallback_scene = result_node.scene
                 income_delta = service_income(result, submission)
                 service_event_id = store.append_event(
                     store.current_tick,
@@ -3904,6 +3961,9 @@ class WorldSceneService:
                         "result": result.to_dict(),
                         "income_delta": income_delta,
                     },
+                )
+                fallback_scene = self._service_feedback(
+                    order, result, service_event_id, result_node.scene.scene_id, arrival.topic
                 )
                 store.record_story_branch_commit(
                     day_index=day_index,
@@ -3940,34 +4000,26 @@ class WorldSceneService:
             replay=replay,
             elapsed_ms=round((monotonic_seconds() - local_started) * 1000),
         )
-        if replay:
+        if replay or self.experience_mode == "local" or result.category is ServiceCategory.WRONG:
             return OrderResolution(result, fallback_scene, income_delta)
         reaction_scene = fallback_scene
         provider_started = monotonic_seconds()
         provider_error: Exception | None = None
         event_topic = arrival.topic
         event_reference = self._short_event_topic(event_topic)
-        if self.experience_mode == "local":
-            reaction_scene = self._local_reaction_scene(
-                self._local_order(order),
-                result,
-                service_event_id,
-                scene_id=fallback_scene.scene_id,
+        try:
+            provider = self.provider_factory()
+            reaction_scene = self._generated_reaction(
+                order, result, service_event_id, store.current_tick,
+                self._engine(store, provider), scene_id=fallback_scene.scene_id,
+                event_topic=event_topic,
+                personal_stake=f"{event_reference}仍影响{order.customer_id}今晚的选择",
+                unresolved_question=f"{event_reference}接下来会怎样",
             )
-        else:
-            try:
-                provider = self.provider_factory()
-                reaction_scene = self._generated_reaction(
-                    order, result, service_event_id, store.current_tick,
-                    self._engine(store, provider), scene_id=fallback_scene.scene_id,
-                    event_topic=event_topic,
-                    personal_stake=f"{event_reference}仍影响{order.customer_id}今晚的选择",
-                    unresolved_question=f"{event_reference}接下来会怎样",
-                )
-            except Exception as exc:
-                provider_error = exc
-                reaction_scene = fallback_scene
-                self._report_error("selected result provider fallback", exc)
+        except Exception as exc:
+            provider_error = exc
+            reaction_scene = fallback_scene
+            self._report_error("selected result provider fallback", exc)
 
         if provider_error is not None:
             with store.transaction():

@@ -560,6 +560,49 @@ class DailyStoryGraphTests(unittest.TestCase):
             self.assertIn("来杯", arrival.scene.order.display_text)
             self.assertNotIn("事件", "".join(line.text for line in arrival.scene.lines))
 
+    def test_local_menu_varies_across_days_and_replays_exactly(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "world.sqlite3"
+            service = WorldSceneService(path, experience_mode="local")
+            customers = []
+            flavors = set()
+            for day in range(1, 13):
+                graph = service.prepare_daily_story_skeleton(day)
+                orders = [n.scene.order for n in graph.nodes if n.scene and n.scene.order]
+                tastes = {order.preference_tags[0] for order in orders}
+                self.assertEqual(len(tastes), 3)
+                flavors.update(tastes)
+                customers.append(tuple(order.customer_id for order in orders))
+                for order in orders:
+                    self.assertEqual(len(order.preference_tags), 1)
+                    self.assertIn("酒精", order.display_text)
+                    self.assertIn(service._local_flavor(order), order.display_text)
+                self.assertEqual(service.prepare_daily_story_skeleton(day), graph)
+            self.assertEqual(len(set(customers[4:8])), 4)
+            self.assertEqual(flavors, {"sweet", "sour", "spicy", "bitter", "bubbly"})
+
+    def test_local_order_explains_missing_alcohol_and_replays_actual_result(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "world.sqlite3"
+            service = WorldSceneService(path, daily_story_mode=True, experience_mode="local")
+            service.prepare_story_day({})
+            self._ack_opening_gates(service, "intro")
+            self._ack_opening_gates(service, "music")
+            arrival = service.open_scene({"request_id": "arrival"})
+            self.assertEqual(len(arrival.lines), 2)
+            self.assertEqual(arrival.lines[0].text, arrival.order.display_text)
+            service.ack_scene(self._ack(arrival.scene_id, "ordered", "order_started"))
+            drink = self._exact_drink("srush")
+            drink["karmotrine"] = 0
+            result = service.resolve_order({
+                "request_id": "dry", "scene_id": arrival.scene_id,
+                "order_id": arrival.order.order_id, "drink": drink,
+            })
+            self.assertEqual(result.income_delta, 0)
+            self.assertIn("没加酒精", result.scene.lines[0].text)
+            resumed = WorldSceneService(path, daily_story_mode=True, experience_mode="local")
+            self.assertEqual(resumed.open_scene({"request_id": "resume"}), result.scene)
+
     def test_local_experience_resolves_drink_without_provider_dialogue(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = Path(temp_dir) / "world.sqlite3"

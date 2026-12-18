@@ -61,6 +61,28 @@ class DrinkRuleTests(unittest.TestCase):
         self.assertEqual(wrong.beverage_id, "failed")
         self.assertEqual(wrong.category, ServiceCategory.WRONG)
 
+    def test_all_order_profiles_have_a_payable_exact_recipe(self) -> None:
+        recipes = {recipe.drink_id: recipe for recipe in DRINK_RECIPES}
+        for customer in ("alma", "sei", "dorothy", "stella", "dana"):
+            for event_id in range(20, 26):
+                order = order_for_customer(customer, event_id)
+                recipe = recipes[order.requested_drink_id]
+                ingredients = list(recipe.ingredients)
+                if recipe.optional_karmotrine:
+                    ingredients[4] = 1
+                drink = submission(
+                    tuple(ingredients), ice=recipe.ice, aged=recipe.aged,
+                    preparation=recipe.preparation,
+                )
+                result = evaluate_service(order, drink)
+                self.assertEqual(result.category, ServiceCategory.EXACT, order.display_text)
+                self.assertGreater(service_income(result, drink), 0)
+
+    def test_alcohol_alone_does_not_satisfy_a_taste_request(self) -> None:
+        beer_order = order_for_customer("dana", 1)
+        sweet = submission((2, 0, 1, 0, 1))
+        self.assertEqual(evaluate_service(beer_order, sweet).category, ServiceCategory.WRONG)
+
     def test_original_recipe_prices_and_big_glass_surcharge(self) -> None:
         expected_prices = {
             "fmoai": 150, "srush": 150, "sstar": 150, "bfairy": 170,

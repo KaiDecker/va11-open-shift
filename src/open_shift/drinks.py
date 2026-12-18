@@ -377,7 +377,8 @@ def evaluate_service(order: DrinkOrder, submission: DrinkSubmission) -> ServiceR
     alcohol_ok = _alcohol_matches(order, drink)
     if drink.drink_id == order.requested_drink_id and alcohol_ok:
         category = ServiceCategory.SPECIAL if drink.doubled else ServiceCategory.EXACT
-    elif alcohol_ok and drink.tags.intersection(order.preference_tags):
+    # Alcohol is a constraint, not a substitute for a requested flavor.
+    elif alcohol_ok and (drink.tags.intersection(order.preference_tags) - {"strong"}):
         category = ServiceCategory.ACCEPTABLE
     else:
         category = ServiceCategory.WRONG
@@ -438,11 +439,11 @@ _ORDER_PROFILES: dict[str, tuple[_OrderProfile, ...]] = {
             ),
         ),
         _OrderProfile(
-            "bjane",
-            ("spicy", "classic", "strong"),
+            "mablast",
+            ("spicy", "manly", "strong"),
             (
-                "Jill，想喝辛辣又经典的，要有酒精。",
-                "来一杯 Bleeding Jane，带酒精，辛辣一点。",
+                "今天想喝辣的，Jill。酒精也得有。",
+                "来杯 Marsblast。辣一点，带酒精的。",
             ),
         ),
     ),
@@ -503,7 +504,7 @@ _ORDER_PROFILES: dict[str, tuple[_OrderProfile, ...]] = {
             "blight",
             ("spicy", "promo", "ice", "strong"),
             (
-                "Jill，来杯冰多一点、带劲的，要有酒精。",
+                "Jill，来杯辣的。加冰，要有酒精。",
                 "一杯 Bloom Light，冰别省掉，酒精也别省。",
             ),
         ),
@@ -529,7 +530,7 @@ _ORDER_PROFILES: dict[str, tuple[_OrderProfile, ...]] = {
             "moblast",
             ("sweet", "girly"),
             (
-                "Jill，我想喝点甜的，带酒精，最好有点女性化的感觉。",
+                "Jill，能给我调杯甜的吗？加点酒精就好。",
                 "给我一杯 Moonblast，做得漂亮些，而且要有酒精。",
             ),
         ),
@@ -537,7 +538,7 @@ _ORDER_PROFILES: dict[str, tuple[_OrderProfile, ...]] = {
             "fdream",
             ("sour", "girly"),
             (
-                "Jill，来点酸的、女性化的，要有酒精。",
+                "我想喝杯酸的，Jill。加点酒精吧。",
                 "给我一杯 Fluffy Dream，酸口但要带酒精。",
             ),
         ),
@@ -562,8 +563,14 @@ def order_for_customer(customer_id: str, event_id: int) -> DrinkOrder:
     # through the expanded category set while remaining deterministic.
     profile_index = 0 if event_id < 20 else (event_id - 20) % len(profiles)
     profile = profiles[profile_index]
+    return _profile_order(customer_id, event_id, profile, event_id)
+
+
+def _profile_order(
+    customer_id: str, event_id: int, profile: _OrderProfile, variant: int
+) -> DrinkOrder:
     recipe = next(item for item in DRINK_RECIPES if item.drink_id == profile.drink_id)
-    display_text = profile.request_variants[event_id % len(profile.request_variants)]
+    display_text = profile.request_variants[variant % len(profile.request_variants)]
     return DrinkOrder(
         f"order_{event_id}",
         customer_id,
@@ -573,3 +580,17 @@ def order_for_customer(customer_id: str, event_id: int) -> DrinkOrder:
         profile.alcohol_requirement,
         display_text,
     )
+
+
+def daily_order_for_customer(
+    customer_id: str, event_id: int, day: int, used_flavors: set[str]
+) -> DrinkOrder:
+    """Pick a new taste when possible, even if several days reuse one event."""
+    profiles = _ORDER_PROFILES[customer_id]
+    start = (day - 1) % len(profiles)
+    choices = profiles[start:] + profiles[:start]
+    profile = next(
+        (p for p in choices if p.preference_tags[0] not in used_flavors),
+        choices[0],
+    )
+    return _profile_order(customer_id, event_id, profile, day - 1)
