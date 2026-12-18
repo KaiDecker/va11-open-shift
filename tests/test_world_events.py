@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -503,6 +504,43 @@ class WorldEventTests(unittest.TestCase):
                 self.assertIsNotNone(
                     store.get_meta("llm_public_event_selection:2")
                 )
+
+    def test_foreground_can_take_over_while_prefetch_is_waiting(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowProvider(MockProvider):
+            def generate_world_event_candidates(self, day, context):
+                started.set()
+                release.wait(5)
+                return (WorldEventTests._event(),)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = WorldSceneService(
+                Path(temp_dir) / "world.sqlite3", provider_factory=SlowProvider,
+                daily_story_mode=True, prefetch_days=1,
+            )
+            service.prepare_story_day({})
+            try:
+                self.assertTrue(started.wait(2))
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    try:
+                        opening = executor.submit(service.open_scene, {"request_id": "today"})
+                        self.assertEqual(opening.result(timeout=2).scene_id, "opening_day_1")
+                        tomorrow = executor.submit(service.prepare_daily_story_skeleton, 2)
+                        graph = tomorrow.result(timeout=2)
+                    finally:
+                        release.set()
+            finally:
+                release.set()
+                service.wait_for_background_generation(5)
+            with WorldStore(service.db_path) as store:
+                self.assertIsNone(store.get_meta("llm_public_event_selection:2"))
+                self.assertIsNotNone(store.get_meta("scheduled_public_event_selection:2"))
+                record = store.get_daily_story_graph(2, DAILY_STORY_GRAPH_VERSION)
+                self.assertEqual(record["graph"], graph.to_dict())
+                receipt = json.loads(store.get_meta("background_generation:2"))
+                self.assertIn(receipt["status"], {"ready", "fallback"})
 
     def test_prefetch_provider_failure_uses_local_event_and_is_idempotent(self) -> None:
         class FailingProvider(MockProvider):

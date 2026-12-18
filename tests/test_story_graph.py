@@ -4,8 +4,10 @@ import copy
 import json
 import re
 import tempfile
+import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from open_shift.dialogue import (
@@ -770,6 +772,157 @@ class DailyStoryGraphTests(unittest.TestCase):
                 self.assertEqual(record["status"], "ready")
                 self.assertEqual(record["attempt_count"], 2)
 
+    def test_late_dialogue_cannot_replace_a_playable_graph_or_its_cursor(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowDialogue(RecordingProvider):
+            def generate_dialogue_line(self, context):
+                started.set()
+                release.wait(5)
+                return super().generate_dialogue_line(context)
+
+        with tempfile.TemporaryDirectory() as temp_dir, ThreadPoolExecutor(2) as pool:
+            path = Path(temp_dir) / "world.sqlite3"
+            service = WorldSceneService(path, provider_factory=SlowDialogue)
+            pending = pool.submit(service.prepare_daily_story_graph, 1)
+            try:
+                self.assertTrue(started.wait(2))
+                graph = pool.submit(service.prepare_daily_story_skeleton, 1).result(timeout=2)
+                next_node = "day_1_customer_1_exact"
+                with WorldStore(path) as store:
+                    store.advance_daily_story_cursor(
+                        1, graph.generation_version, graph.entry_node_id, next_node
+                    )
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=5), graph)
+            with WorldStore(path) as store:
+                progress = store.get_daily_story_progress(1, graph.generation_version)
+                self.assertEqual(progress["current_node_id"], next_node)
+
+    def test_local_legacy_scene_ignores_remote_factory(self) -> None:
+        def forbidden_factory():
+            raise AssertionError("local legacy scene constructed a provider")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = WorldSceneService(
+                Path(temp_dir) / "world.sqlite3", experience_mode="local",
+                provider_factory=forbidden_factory, advance_minutes=60,
+            )
+            scene = service.open_scene({"request_id": "local-legacy"})
+            self.assertIsNotNone(scene.order)
+
+    def test_migration_matches_exact_day_and_clears_transcript_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "world.sqlite3"
+            service = WorldSceneService(path, daily_story_mode=True)
+            service.prepare_daily_story_skeleton(1)
+            with WorldStore(path) as store:
+                preserved = {
+                    "bridge_ack:opening_day_10": "100",
+                    "bridge_open:later": '{"story_day":10}',
+                    "bridge_ack_request:later": '{"scene_id":"pre_opening_day_10"}',
+                    "story_scene_node:later": '{"day_index":11}',
+                    "bridge_open:unrelated": '{"scene":{"lines":[{"text":"opening_day_1"}]}}',
+                }
+                for key, value in preserved.items():
+                    store.set_meta(key, value)
+                store.set_meta("bridge_open:current", json.dumps({"story_day": 1}))
+                store.set_meta("bridge_ack_request:current", '{"scene_id":"opening_day_1"}')
+                store.set_meta("story_materialized_scene:v_local:pre_opening_day_1", "{}")
+                for day in (1, 10):
+                    service._persist_dialogue_transcript(
+                        store, story_day=day, scene_id=f"opening_day_{day}", lines=[]
+                    )
+                with store.transaction():
+                    store.migrate_incompatible_daily_story(1, "new_version")
+                for key, value in preserved.items():
+                    self.assertEqual(store.get_meta(key), value, key)
+                self.assertIsNone(store.get_meta("bridge_open:current"))
+                self.assertIsNone(store.get_meta("bridge_ack_request:current"))
+                self.assertIsNone(store.get_meta("story_materialized_scene:v_local:pre_opening_day_1"))
+                self.assertIsNone(store.get_meta("dialogue_transcript:opening_day_1"))
+                service._persist_dialogue_transcript(
+                    store, story_day=1, scene_id="opening_day_1", lines=[]
+                )
+                self.assertCountEqual(
+                    [e["payload"]["story_day"] for e in store.list_events()
+                     if e["event_type"] == "dialogue_transcript"],
+                    [1, 10],
+                )
+
+    def test_future_graph_migration_preserves_active_shift(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "world.sqlite3"
+            with WorldStore(path) as store:
+                create_demo_world(store, MockProvider())
+                event_id = store.append_event(0, "worked", "alma")
+                store.begin_daily_story_graph(2, "old_version", 0, (event_id,))
+                store.set_meta("current_story_day", 1)
+                store.set_meta("player_shift_income", 180)
+                store.set_meta("shift_phase", "save_required")
+            WorldSceneService(path, experience_mode="local").prepare_daily_story_skeleton(2)
+            with WorldStore(path) as store:
+                self.assertEqual(store.get_meta("player_shift_income"), "180")
+                self.assertEqual(store.get_meta("shift_phase"), "save_required")
+
+    def test_switching_modes_keeps_served_drinks_and_active_cursor(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "world.sqlite3"
+            local = WorldSceneService(path, experience_mode="local", daily_story_mode=True)
+            local.prepare_story_day({})
+            self._ack_opening_gates(local, "ambient")
+            self._ack_opening_gates(local, "music")
+            arrival = local.open_scene({"request_id": "first-order"})
+            assert arrival.order is not None
+            local.ack_scene(self._ack(arrival.scene_id, "first-ack", "order_started"))
+            result = local.resolve_order({
+                "request_id": "serve", "scene_id": arrival.scene_id,
+                "order_id": arrival.order.order_id,
+                "drink": self._exact_drink(arrival.order.requested_drink_id),
+            })
+            with WorldStore(path) as store:
+                income = store.get_meta("player_shift_income")
+                self.assertGreater(int(income), 0)
+                before = store.list_events()
+            agent = WorldSceneService(path, experience_mode="agent", daily_story_mode=True)
+            agent.prepare_story_day({})
+            with WorldStore(path) as store:
+                self.assertEqual(store.get_meta("player_shift_income"), income)
+                self.assertEqual(store.list_events(), before)
+                self.assertEqual(len(store.list_story_branch_commits()), 1)
+            reaction = agent.open_scene({"request_id": "agent-reaction"})
+            self.assertEqual(reaction.scene_id, result.scene.scene_id)
+            self.assertNotEqual(reaction.lines, result.scene.lines)
+            agent.ack_scene(self._ack(reaction.scene_id, "result-ack", "continued_in_bar"))
+            local.prepare_story_day({})
+            second = local.open_scene({"request_id": "second-order"})
+            self.assertEqual(second.scene_id, "day_1_customer_2_order")
+            self.assertTrue(second.order.order_id.endswith("_local"))
+            with WorldStore(path) as store:
+                self.assertEqual(store.get_meta("player_shift_income"), income)
+                self.assertEqual(len(store.list_story_branch_commits()), 1)
+                self.assertEqual(store._conn.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_mode_switch_recovers_completed_day_once(self) -> None:
+        for previous, current in (("local", "agent"), ("agent", "local")):
+            with self.subTest(previous=previous), tempfile.TemporaryDirectory() as temp_dir:
+                path = Path(temp_dir) / "world.sqlite3"
+                graph = WorldSceneService(path, experience_mode=previous).prepare_daily_story_skeleton(1)
+                with WorldStore(path) as store:
+                    store.advance_daily_story_cursor(1, graph.generation_version, graph.entry_node_id, None)
+                    store.set_meta("player_shift_income", 180)
+                service = WorldSceneService(path, experience_mode=current, daily_story_mode=True)
+                for attempt in range(2):
+                    result = service.prepare_story_day({"request_id": str(attempt)})
+                    self.assertEqual(result["world_day"], 2)
+                with WorldStore(path) as store:
+                    self.assertEqual(store.get_meta("player_shift_income_day_1"), "180")
+                    self.assertEqual(store.get_meta("player_shift_income"), "0")
+                    self.assertEqual(sum(e["event_type"] == "player_shift_completed"
+                                         for e in store.list_events()), 1)
+
     def test_stage21_migrates_old_active_day_back_to_opening(self) -> None:
         old_version = "stage_19_full_day_v1"
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -786,8 +939,8 @@ class DailyStoryGraphTests(unittest.TestCase):
                 events = WorldSceneService._daily_source_events(store.list_events())
                 source_ids = tuple(int(event["event_id"]) for event in events)
                 store.begin_daily_story_graph(1, old_version, store.current_tick, source_ids)
-                old_graph = service._build_daily_story_skeleton(
-                    1,
+                old_graph = service._build_daily_story_graph(
+                    store, 1,
                     store.current_tick,
                     events,
                     {agent.agent_id: agent.display_name for agent in store.list_agents()},
@@ -833,7 +986,7 @@ class DailyStoryGraphTests(unittest.TestCase):
                 events = WorldSceneService._daily_source_events(store.list_events())
                 source_ids = tuple(int(event["event_id"]) for event in events)
                 names = {agent.agent_id: agent.display_name for agent in store.list_agents()}
-                prior_graph = service._build_daily_story_skeleton(1, 0, events, names).to_dict()
+                prior_graph = service._build_daily_story_graph(store, 1, 0, events, names).to_dict()
                 prior_graph["generation_version"] = old_version
                 store.begin_daily_story_graph(1, old_version, 0, source_ids)
                 store.complete_daily_story_graph(1, old_version, prior_graph)
@@ -847,7 +1000,7 @@ class DailyStoryGraphTests(unittest.TestCase):
                         (old_version,),
                     )
 
-                active_graph = service._build_daily_story_skeleton(2, 0, events, names).to_dict()
+                active_graph = service._build_daily_story_graph(store, 2, 0, events, names).to_dict()
                 active_graph["generation_version"] = old_version
                 store.begin_daily_story_graph(2, old_version, 0, source_ids)
                 store.complete_daily_story_graph(2, old_version, active_graph)
@@ -856,7 +1009,7 @@ class DailyStoryGraphTests(unittest.TestCase):
                 )
                 # A target-version draft may already exist when an interrupted
                 # upgrade is retried; migration must remove it with the old one.
-                target_graph = service._build_daily_story_skeleton(2, 0, events, names).to_dict()
+                target_graph = service._build_daily_story_graph(store, 2, 0, events, names).to_dict()
                 store.begin_daily_story_graph(2, DAILY_STORY_GRAPH_VERSION, 0, source_ids)
                 store.complete_daily_story_graph(2, DAILY_STORY_GRAPH_VERSION, target_graph)
 

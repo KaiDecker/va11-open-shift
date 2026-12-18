@@ -29,6 +29,48 @@ def _json_dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+_SCENE_DAY = re.compile(r"(?:^|_)day_([0-9]+)(?:_|$)")
+_STORY_RECEIPTS = {
+    "bridge_ack", "bridge_ack_request", "bridge_open", "bridge_scene",
+    "bridge_scene_payload", "bridge_order", "bridge_order_request",
+    "story_scene_node", "story_materialized_scene", "dialogue_transcript",
+}
+
+
+def story_day_for_scene(scene_id: str) -> int:
+    """Read a whole day token from an ambient scene, customer node or order ID."""
+    match = _SCENE_DAY.search(scene_id)
+    return int(match.group(1)) if match else 0
+
+
+def _receipt_matches_day(key: str, value: str, day: int) -> bool:
+    """Inspect identifiers only. Dialogue text and client request IDs are opaque."""
+    if key in {f"break_pending_day_{day}", f"music_selected_day_{day}"}:
+        return True
+    kind, _, identifier = key.partition(":")
+    if kind not in _STORY_RECEIPTS:
+        return False
+    if kind not in {"bridge_open", "bridge_ack_request", "bridge_order_request"}:
+        # Local materialized scenes include a version prefix.
+        if story_day_for_scene(identifier.rsplit(":", 1)[-1]) == day:
+            return True
+    try:
+        record = json.loads(value)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    if record.get("story_day") == day or record.get("day_index") == day:
+        return True
+    for item in (record, record.get("scene"), record.get("order")):
+        if isinstance(item, dict) and any(
+            story_day_for_scene(str(item.get(field, ""))) == day
+            for field in ("scene_id", "node_id", "order_id", "story_node_id")
+        ):
+            return True
+    return False
+
+
 class WorldStore:
     """SQLite persistence boundary for all authoritative world state."""
 
@@ -350,6 +392,48 @@ class WorldStore:
             "attempt_count": int(row["attempt_count"]),
         }
 
+    def switch_daily_story_mode(
+        self, day: int, old_version: str, new_version: str, graph: Mapping[str, Any]
+    ) -> None:
+        """Move an active cursor and its commits to a compatible dialogue graph."""
+        with self.transaction():
+            old = self.get_daily_story_graph(day, old_version)
+            progress = self.get_daily_story_progress(day, old_version)
+            if old is None or progress is None or progress["status"] != "active":
+                raise ValueError("mode switch requires an active story")
+            if self.get_daily_story_graph(day, new_version) is not None:
+                raise ValueError("conflicting story graphs during mode switch")
+            self.begin_daily_story_graph(
+                day, new_version, old["source_tick"], old["source_event_ids"]
+            )
+            self.complete_daily_story_graph(day, new_version, graph)
+            self._conn.execute(
+                """UPDATE daily_story_progress
+                   SET current_node_id = ?, committed_branch_count = ?
+                   WHERE day_index = ? AND generation_version = ?""",
+                (progress["current_node_id"], progress["committed_branch_count"], day, new_version),
+            )
+            self._conn.execute(
+                """UPDATE story_branch_commits SET generation_version = ?
+                   WHERE day_index = ? AND generation_version = ?""",
+                (new_version, day, old_version),
+            )
+            self._conn.execute(
+                "DELETE FROM daily_story_progress WHERE day_index = ? AND generation_version = ?",
+                (day, old_version),
+            )
+            self._conn.execute(
+                "DELETE FROM daily_story_graphs WHERE day_index = ? AND generation_version = ?",
+                (day, old_version),
+            )
+            # Request IDs can recur after a launcher restart. Only invalidate
+            # scene replies. ACKs, served orders and transcript receipts stand.
+            rows = self._conn.execute(
+                "SELECT key, value FROM world_meta WHERE key GLOB 'bridge_open:*'"
+            )
+            stale = [(k,) for k, v in rows if _receipt_matches_day(k, v, day)]
+            self._conn.executemany("DELETE FROM world_meta WHERE key = ?", stale)
+
     def migrate_incompatible_daily_story(
         self, day_index: int, generation_version: str
     ) -> dict[str, Any] | None:
@@ -362,34 +446,17 @@ class WorldStore:
         Completed prior days are never touched.
         """
         old_rows = self._conn.execute(
-            "SELECT * FROM daily_story_graphs WHERE day_index = ? AND generation_version <> ?",
+            """
+            SELECT g.generation_version FROM daily_story_graphs AS g
+            LEFT JOIN daily_story_progress AS p USING (day_index, generation_version)
+            WHERE g.day_index = ? AND g.generation_version <> ?
+              AND (p.status IS NULL OR p.status = 'active')
+            """,
             (day_index, generation_version),
         ).fetchall()
-        if not old_rows:
-            return None
-        active_old = False
-        for row in old_rows:
-            progress = self._conn.execute(
-                "SELECT status FROM daily_story_progress WHERE day_index = ? AND generation_version = ?",
-                (day_index, row["generation_version"]),
-            ).fetchone()
-            if progress is None or progress[0] == "active":
-                active_old = True
-                break
-        if not active_old:
+        if not old_rows or self.has_completed_daily_story(day_index):
             return None
 
-        day_token = f"day_{day_index}_"
-        scene_tokens = (
-            f"opening_day_{day_index}",
-            f"doorbell_day_{day_index}",
-            f"pre_opening_day_{day_index}",
-            f"music_selection_day_{day_index}",
-            f"break_day_{day_index}",
-            f"closing_day_{day_index}",
-            f"settlement_day_{day_index}",
-            day_token,
-        )
         delete_event_ids: set[int] = set()
         for row in self._conn.execute(
             "SELECT service_event_id FROM story_branch_commits WHERE day_index = ?",
@@ -414,9 +481,10 @@ class WorldStore:
                     "player_scene_ack",
                     "dialogue_provider_error",
                     "dialogue_provider_fallback",
+                    "dialogue_validation_fallback",
                     "dialogue_transcript",
                 }
-            ) or any(token in scene_id for token in scene_tokens):
+            ) or story_day_for_scene(scene_id) == day_index:
                 delete_event_ids.add(int(row["event_id"]))
         # Remove the referencing commits before their service events; foreign
         # keys are enabled on every WorldStore connection.
@@ -438,58 +506,16 @@ class WorldStore:
         self._conn.execute("DELETE FROM daily_story_progress WHERE day_index = ?", (day_index,))
         self._conn.execute("DELETE FROM daily_story_graphs WHERE day_index = ?", (day_index,))
 
-        meta_rows = self._conn.execute("SELECT key FROM world_meta").fetchall()
-        for row in meta_rows:
-            key = str(row[0])
-            raw_value = self.get_meta(key, "") or ""
-            if key.startswith("bridge_ack_request:"):
-                # ACK request ids are client-session scoped.  Keep receipts
-                # from completed days, but remove current-day requests when
-                # their scene id or payload identifies this migration.
-                if any(token in raw_value for token in scene_tokens) or f'"story_day":{day_index}' in raw_value:
-                    self._conn.execute("DELETE FROM world_meta WHERE key = ?", (key,))
-                continue
-            try:
-                parsed_value = json.loads(raw_value)
-            except (TypeError, ValueError):
-                parsed_value = None
-            parsed_text = json.dumps(parsed_value, ensure_ascii=False, separators=(",", ":")) if parsed_value is not None else raw_value
-            if key.startswith((
-                "bridge_ack:", "bridge_ack_request:", "bridge_open:",
-                "bridge_scene:", "bridge_scene_payload:", "bridge_order:",
-                "bridge_order_request:", "story_scene_node:",
-                "story_materialized_scene:",
-            )):
-                value = key.split(":", 1)[1]
-                contains_day = (
-                    f'"story_day":{day_index}' in raw_value
-                    or f'"day_index":{day_index}' in raw_value
-                )
-                if (
-                    any(token in value for token in scene_tokens)
-                    or any(token in raw_value for token in scene_tokens)
-                    or any(token in parsed_text for token in scene_tokens)
-                    or contains_day
-                    or f"order_day_{day_index}_" in value
-                    or f"order_day_{day_index}_" in raw_value
-                ):
-                    self._conn.execute("DELETE FROM world_meta WHERE key = ?", (key,))
-            elif key in {
-                f"break_pending_day_{day_index}",
-                f"music_selected_day_{day_index}",
-            }:
-                self._conn.execute("DELETE FROM world_meta WHERE key = ?", (key,))
-
-        self._conn.execute(
-            "INSERT INTO world_meta(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            ("player_shift_income", "0"),
-        )
-        self._conn.execute(
-            "INSERT INTO world_meta(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            ("shift_phase", "playing"),
-        )
+        receipts = self._conn.execute("SELECT key, value FROM world_meta")
+        stale_keys = [
+            (key,) for key, value in receipts if _receipt_matches_day(key, value, day_index)
+        ]
+        self._conn.executemany("DELETE FROM world_meta WHERE key = ?", stale_keys)
+        # A prefetched day has its own graph, but income and phase belong to
+        # the shift currently being played.
+        if day_index == int(self.get_meta("current_story_day", "1") or 1):
+            self.set_meta("player_shift_income", 0)
+            self.set_meta("shift_phase", "playing")
         return {
             "day": day_index,
             "old_versions": [str(row["generation_version"]) for row in old_rows],
@@ -632,6 +658,13 @@ class WorldStore:
             )
             if cursor.rowcount != 1:
                 raise ValueError("daily story graph was not generating")
+
+    def has_completed_daily_story(self, day_index: int) -> bool:
+        """Completion belongs to the shift, regardless of dialogue version."""
+        return self._conn.execute(
+            "SELECT 1 FROM daily_story_progress WHERE day_index = ? AND status = 'completed'",
+            (day_index,),
+        ).fetchone() is not None
 
     def get_daily_story_progress(
         self, day_index: int, generation_version: str
@@ -965,21 +998,26 @@ class WorldStore:
             )
             return int(cursor.lastrowid)
 
+    @staticmethod
+    def _event_from_row(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "event_id": int(row["event_id"]),
+            "tick": int(row["tick"]),
+            "event_type": row["event_type"],
+            "actor_id": row["actor_id"],
+            "target_id": row["target_id"],
+            "payload": json.loads(row["payload_json"]),
+        }
+
+    def get_event(self, event_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM events WHERE event_id = ?", (event_id,)
+        ).fetchone()
+        return self._event_from_row(row) if row is not None else None
+
     def list_events(self) -> list[dict[str, Any]]:
-        rows = self._conn.execute(
-            "SELECT * FROM events ORDER BY event_id"
-        ).fetchall()
-        return [
-            {
-                "event_id": int(row["event_id"]),
-                "tick": int(row["tick"]),
-                "event_type": row["event_type"],
-                "actor_id": row["actor_id"],
-                "target_id": row["target_id"],
-                "payload": json.loads(row["payload_json"]),
-            }
-            for row in rows
-        ]
+        rows = self._conn.execute("SELECT * FROM events ORDER BY event_id")
+        return [self._event_from_row(row) for row in rows]
 
     def append_memory(
         self,
