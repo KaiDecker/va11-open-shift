@@ -35,13 +35,22 @@ python -m unittest discover -s tests -v
 - 是否做了真实或 MockProvider 验收
 - 是否新增了安全边界或迁移说明
 
-## 提交 PR
+## 提交信息与 PR 标题
 
-PR 标题使用中文，例如：
+提交信息使用英文，标题遵循 Conventional Commits 的 `type: description` 或
+`type(scope): description` 格式。用半角冒号和一个空格，简短说明这次改动。
+描述以动词原形开头。需要补充原因或兼容性说明时，空一行后用英文写正文。
 
 ```text
-feat：完善发行包贡献说明
+feat: add a portable Windows package
+fix(launcher): preserve the selected game mode during repair
+docs: explain how to run the portable package
+test: cover save recovery across shifts
 ```
+
+## 提交 PR
+
+PR 标题沿用上述英文格式，方便合并时直接作为提交标题。
 
 PR body 使用维护者模板的中文结构：`## 为什么`、`## 改动`、`## 验证`；只有确实
 有长期价值时才增加其他章节。请在 PR 中保留可复现的测试结果，不要提交密钥或生成文件。
