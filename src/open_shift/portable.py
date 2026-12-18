@@ -15,6 +15,7 @@ from pathlib import Path
 from . import cli
 from .data_delta import DataDeltaError, apply_delta
 from .game_data import inspect_game_data
+from .launcher import LauncherError, check_runtime_available
 from .patch_contract import PatchContractError, load_patch_manifest, validate_patch_target
 
 
@@ -70,6 +71,20 @@ def _stamp(path: Path) -> list[int]:
     return [stat.st_size, stat.st_mtime_ns]
 
 
+def _asset_stamps(source: Path) -> dict[str, list[int]]:
+    """Inventory read-only dependencies. Player settings may change in place."""
+    files = {name: _stamp(source / name) for name in FILES}
+    for folder in FOLDERS:
+        for path in (source / folder).rglob("*"):
+            if path.is_file():
+                files[path.relative_to(source).as_posix()] = _stamp(path)
+    return files
+
+
+def _copy_stamps(game: Path, assets: dict[str, list[int]]) -> dict[str, list[int]]:
+    return {name: _stamp(game / name) for name in ("data.win", *assets)}
+
+
 def prepare_game(source: Path, runtime: Path, home: Path) -> Path:
     """Publish only a complete private game copy. Never clear an existing folder."""
     source = source.resolve()
@@ -87,10 +102,11 @@ def prepare_game(source: Path, runtime: Path, home: Path) -> Path:
             raise ValueError(f"游戏目录缺少 {name} 文件夹。")
     # Size and modification times only decide whether to refresh the local
     # cache. They do not decide which Steam releases are accepted.
+    assets = _asset_stamps(source)
     stamp = {
         "source": str(source), "data": _stamp(original), "delta": _stamp(delta),
         "manifest": _stamp(manifest_file),
-        "files": {name: _stamp(source / name) for name in FILES},
+        "files": assets,
     }
     home.mkdir(parents=True, exist_ok=True)
     receipt = home / "instance.json"
@@ -98,8 +114,7 @@ def prepare_game(source: Path, runtime: Path, home: Path) -> Path:
         prior = json.loads(receipt.read_text(encoding="utf-8"))
         game = (home / prior["instance"]).resolve()
         if (game.parent == home and game.name.startswith("game-")
-                and prior["input"] == stamp and prior["output"] == _stamp(game / "data.win")
-                and all((game / name).is_file() for name in FILES)
+                and prior["input"] == stamp and prior["output"] == _copy_stamps(game, assets)
                 and all((game / name).is_dir() for name in FOLDERS)):
             return game
     except (KeyError, OSError, ValueError, TypeError):
@@ -123,8 +138,8 @@ def prepare_game(source: Path, runtime: Path, home: Path) -> Path:
             if (source / name).is_dir():
                 shutil.copytree(source / name, stage / name)
         game = home / ("game-" + Path(temp).name.removeprefix("prepare-"))
+        record = {"instance": game.name, "input": stamp, "output": _copy_stamps(stage, assets)}
         stage.rename(game)
-        record = {"instance": game.name, "input": stamp, "output": _stamp(game / "data.win")}
         pending = Path(temp) / "instance.json"
         pending.write_text(json.dumps(record), encoding="utf-8")
         pending.replace(receipt)
@@ -182,12 +197,14 @@ def run(argv: list[str]) -> int:
     steam = next((root for root in roots if (root / "Steam2.dll").is_file()), None)
     if steam:
         options.extend(["--steam-root", str(steam)])
+    runtime_file = local / "VA_11_Hall_A/open-shift-runtime.ini"
     if args.check:
+        check_runtime_available(runtime_file)
         with tempfile.TemporaryDirectory(prefix="check-", dir=home) as temp:
             return _launch(Path(temp), Path(temp) / "check.ini", game, app,
                            [sys.executable, str(app), "check-ready"], options)
     print("OPEN SHIFT 运行期间请保留此窗口。", flush=True)
-    return _launch(home, local / "VA_11_Hall_A/open-shift-runtime.ini", game, app, [GAME], options)
+    return _launch(home, runtime_file, game, app, [GAME], options)
 
 
 def _launch(home: Path, runtime_file: Path, game: Path, app: Path,
@@ -207,6 +224,6 @@ def main() -> int:
         return run(sys.argv[1:])
     except (DataDeltaError, PatchContractError) as exc:
         print(f"当前游戏与补丁布局不兼容或补丁已损坏。请确认使用未打其他补丁的 Steam 版。\n{exc}", file=sys.stderr)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, LauncherError) as exc:
         print(f"OPEN SHIFT 启动失败：{exc}", file=sys.stderr)
     return 1

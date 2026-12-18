@@ -75,6 +75,33 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(self.original.read_bytes(), before)
         self.assertFalse(list(self.home.glob("prepare-*")))
 
+    def test_refresh_tracks_nested_assets_and_preserves_previous_instances(self) -> None:
+        nested = Path("sounds/sub/song")
+        (self.source / nested.parent).mkdir()
+        (self.source / nested).write_bytes(b"old")
+        (self.source / "options.ini").write_bytes(b"default")
+
+        def prepare():
+            return portable.prepare_game(self.source, self.runtime, self.home)
+
+        first = prepare()
+        (first / "options.ini").write_bytes(b"user settings")
+        self.assertEqual(prepare(), first)
+        (self.source / nested).write_bytes(b"new music")
+        second = prepare()
+        self.assertNotEqual(first, second)
+        self.assertEqual((second / nested).read_bytes(), b"new music")
+        self.assertEqual((first / nested).read_bytes(), b"old")
+        self.assertEqual((first / "options.ini").read_bytes(), b"user settings")
+        (second / nested).unlink()
+        third = prepare()
+        self.assertNotEqual(second, third)
+        self.assertEqual((third / nested).read_bytes(), b"new music")
+        (third / "GMFile.dll").write_bytes(b"truncated copy")
+        fourth = prepare()
+        self.assertEqual((fourth / "GMFile.dll").read_bytes(), b"dummy")
+        self.assertEqual(prepare(), fourth)
+
     def test_preflight_keeps_steam_read_only(self) -> None:
         with self.assertRaises(ValueError):
             portable.prepare_game(self.source, self.runtime, self.source / "instance")
