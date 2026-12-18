@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from typing import Any, Mapping
 
+from open_shift import scene_dialogue
 from open_shift.byok import (
     APIProtocol,
     BYOKBudgetExceeded,
@@ -486,7 +487,7 @@ class DialogueContractTests(unittest.TestCase):
         self.assertEqual(second_half["music_policy"], "reuse_playlist_after_break")
         self.assertEqual(second_half["break_save"], "resume_after_native_save")
 
-        direction = WorldSceneService._scene_direction(
+        direction = scene_dialogue.scene_direction(
             "service_reaction",
             "休息后接回上一轮没有说完的话题",
             "中场存档页已经关闭，下一位客人开始点单。",

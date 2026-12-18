@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+from open_shift import narrative
 from open_shift.bridge import BridgeApplication, BridgeConfig, BridgeError
 from open_shift.providers import MockProvider
 from open_shift.world_bridge import (
@@ -58,7 +59,7 @@ class WorldEventTests(unittest.TestCase):
             self.assertEqual(item["event_id"], event_id)
             self.assertEqual(item["event_key"], "district_transit_alert")
             self.assertEqual(item["affected_agents"], ["alma", "stella"])
-            premise = service._event_premise(
+            premise = narrative.event_premise(
                 {
                     "event_id": event_id,
                     "event_type": "public_world_event",

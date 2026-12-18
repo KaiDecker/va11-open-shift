@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import threading
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import local_dialogue
+from . import local_dialogue, narrative, scene_dialogue
 from .bridge import (
     BridgeError,
     OrderResolution,
@@ -21,13 +20,11 @@ from .bridge import (
     ScenePackage,
 )
 from .byok import BYOKBudgetExceeded, BYOKError
-from .dialogue import (
-    DialogueTurnContext,
-    DialogueUtterance,
-    PlayerDialogueTurnContext,
-    SceneDirection,
-    validate_dialogue_output,
-    validate_player_dialogue_output,
+from .event_schedule import (
+    LLM_PUBLIC_EVENT_VERSION,
+    SCHEDULED_PUBLIC_EVENT_VERSION,
+    _SCHEDULED_PUBLIC_EVENTS,
+    select_scheduled_public_event,
 )
 from .diagnostics import emit_dialogue_transcript, emit_timing, monotonic_seconds
 from .drinks import (
@@ -38,17 +35,16 @@ from .drinks import (
     ServiceResult,
     daily_order_for_customer,
     evaluate_service,
-    order_for_customer,
     service_income,
 )
 from .engine import SimulationEngine
 from .models import DAY_MINUTES
+from .narrative import NarrativePerspective as NarrativePerspective
 from .providers import ModelProvider, MockProvider
 from .scenario import create_demo_world
 from .store import WorldStore, story_day_for_scene
 from .world_events import (
     CODE_OWNED_DAY_ONE_EVENTS,
-    CITY_EVENT_CHAINS,
     CityEventChainStage,
     PublicWorldEvent,
     character_story_arcs_for_day,
@@ -67,7 +63,6 @@ from .story_graph import (
 )
 
 
-_AGENT_IDS = ("dana", "dorothy", "alma", "stella", "sei")
 _NON_NARRATIVE_EVENTS = {
     "action_rejected",
     "agent_dialogue_completed",
@@ -105,350 +100,6 @@ _NARRATIVE_EVENT_TYPES = frozenset(
 )
 _SHIFT_PHASE_PLAYING = "playing"
 _SHIFT_PHASE_SAVE_REQUIRED = "save_required"
-
-
-@dataclass(frozen=True, slots=True)
-class NarrativePerspective:
-    """A character-facing view of an event used by dialogue generation."""
-
-    event_topic: str
-    personal_stake: str
-    unresolved_question: str
-    short_topic: str
-    anchor: str
-
-    def __post_init__(self) -> None:
-        fields = (
-            self.event_topic,
-            self.personal_stake,
-            self.unresolved_question,
-            self.short_topic,
-            self.anchor,
-        )
-        if any(not isinstance(value, str) or not value.strip() for value in fields):
-            raise ValueError("narrative perspective fields were invalid")
-        if any(len(value) > 240 for value in fields):
-            raise ValueError("narrative perspective field was too long")
-
-SCHEDULED_PUBLIC_EVENT_VERSION = "stage26-candidate-pool-v1"
-LLM_PUBLIC_EVENT_VERSION = "stage27-llm-candidate-v1"
-
-_SCHEDULED_PUBLIC_EVENTS: dict[int, tuple[PublicWorldEvent, ...]] = {
-    2: (
-        PublicWorldEvent(
-        "city_transit_day_2",
-        "city",
-        "developing",
-        "市中心交通线路临时调整",
-        "施工封闭让两条常用线路绕开酒吧附近街区，预计几天内逐步恢复。",
-        ("alma", "stella"),
-        ),
-        PublicWorldEvent(
-            "rainfall_day_2",
-            "local",
-            "active",
-            "今晚的雨势比预报更早抵达",
-            "气象台上调了降雨提醒，低洼路段的积水可能让晚归的人多花一点时间。",
-            ("dorothy", "alma"),
-        ),
-        PublicWorldEvent(
-            "night_market_setup_day_2",
-            "economy",
-            "developing",
-            "夜市摊位开始试着延长营业",
-            "几家摊主把收摊时间往后推，想看看这座城市的夜晚能不能再热闹一会儿。",
-            ("dana", "sei"),
-        ),
-    ),
-    3: (
-        PublicWorldEvent(
-        "night_maintenance_window_day_3",
-        "city",
-        "active",
-        "市政维修调整至深夜",
-        "维修队调整施工时段，酒吧附近街道今晚会短时封闭，清晨前恢复通行。",
-        ("dorothy", "dana"),
-        ),
-        PublicWorldEvent(
-            "district_power_check_day_3",
-            "technology",
-            "developing",
-            "旧城区今晚进行电网检查",
-            "供电公司提醒居民可能遇到短暂降压，商户被建议提前检查冷藏设备。",
-            ("dana", "sei"),
-        ),
-        PublicWorldEvent(
-            "late_bus_detour_day_3",
-            "city",
-            "resolved",
-            "夜班公交恢复绕行班次",
-            "临时施工让夜班公交换了路线，运营方说新的站点安排今晚已经稳定下来。",
-            ("alma", "stella"),
-        ),
-    ),
-    4: (
-        PublicWorldEvent(
-        "apollo_trust_day_4",
-        "economy",
-        "active",
-        "Apollo Trust 发布新的账户审查通知",
-        "银行要求部分客户重新确认身份资料，街区里的小商户开始讨论影响。",
-        ("dana", "sei"),
-        ),
-        PublicWorldEvent(
-            "corporate_payroll_delay_day_4",
-            "economy",
-            "developing",
-            "几家公司的工资到账出现延迟",
-            "财务系统的批次处理比平时慢，员工开始互相确认是不是只有自己的账户出了问题。",
-            ("sei", "dana"),
-        ),
-        PublicWorldEvent(
-            "identity_kiosk_update_day_4",
-            "technology",
-            "resolved",
-            "身份确认终端完成夜间更新",
-            "街区服务终端换上了新的验证程序，运营方称旧资料不会因此消失。",
-            ("alma", "dorothy"),
-        ),
-    ),
-    5: (
-        PublicWorldEvent(
-        "station_exit_reopened_day_5",
-        "city",
-        "resolved",
-        "轨道站重新开放备用出口",
-        "维修提前完成，通往旧城区的备用出口恢复使用，晚间人流逐渐回到原来的路线。",
-        ("alma", "sei"),
-        ),
-        PublicWorldEvent(
-            "station_lost_property_day_5",
-            "local",
-            "developing",
-            "轨道站开始寻找一批失物的主人",
-            "工作人员在维修区域整理出几件无人认领的物品，失物招领窗口今晚延长了时间。",
-            ("dorothy", "alma"),
-        ),
-        PublicWorldEvent(
-            "old_town_freight_day_5",
-            "city",
-            "active",
-            "旧城区夜间货运改走新入口",
-            "备用出口恢复后，商户的补货路线也跟着调整，晚间街道比前几天更拥挤。",
-            ("dana", "sei"),
-        ),
-    ),
-    6: (
-        PublicWorldEvent(
-        "clinic_night_hours_day_6",
-        "health",
-        "developing",
-        "街区诊所试行夜间接诊",
-        "附近诊所从今晚起延长接诊时间，居民无需预约也能处理普通的纳米机不适。",
-        ("dorothy", "alma"),
-        ),
-        PublicWorldEvent(
-            "clinic_waiting_list_day_6",
-            "health",
-            "active",
-            "夜间门诊的等候名单变长",
-            "延长营业后的第一晚来了不少临时求诊的人，诊所提醒大家准备好基本病历。",
-            ("dorothy", "stella"),
-        ),
-        PublicWorldEvent(
-            "pharmacy_stock_check_day_6",
-            "health",
-            "resolved",
-            "街区药房重新盘点常用药品",
-            "几种常用的纳米机护理用品补货完成，药房建议居民别在最后一刻才来购买。",
-            ("alma", "dana"),
-        ),
-    ),
-    7: (
-        PublicWorldEvent(
-        "lilim_health_day_7",
-        "health",
-        "developing",
-        "诊所报告纳米机排斥反应增加",
-        "几家诊所同时提醒居民留意新一批症状，官方仍在核对原因。",
-        ("dorothy", "alma"),
-        ),
-        PublicWorldEvent(
-            "lilim_followup_day_7",
-            "health",
-            "active",
-            "诊所开始回访近期更换装置的居民",
-            "医护人员逐一确认近期症状，官方还没有把变化归因到某一种具体型号。",
-            ("dorothy", "sei"),
-        ),
-        PublicWorldEvent(
-            "night_pharmacy_notice_day_7",
-            "health",
-            "resolved",
-            "药房贴出新的护理提醒",
-            "药房把常见的不适和需要尽快就医的情况分开说明，夜班店员也准备回答问题。",
-            ("alma", "stella"),
-        ),
-    ),
-    8: (
-        PublicWorldEvent(
-        "radio_station_return_day_8",
-        "culture",
-        "developing",
-        "旧城区电台恢复短时播报",
-        "电台修复发射设备后恢复夜间节目，暂时只播报社区通知和交通消息。",
-        ("stella", "dana"),
-        ),
-        PublicWorldEvent(
-            "community_broadcast_day_8",
-            "culture",
-            "active",
-            "社区电台征集夜间节目建议",
-            "恢复播报的电台收到不少听众留言，主持人决定先从本地消息和旧歌单开始。",
-            ("stella", "dorothy"),
-        ),
-        PublicWorldEvent(
-            "radio_repair_credit_day_8",
-            "technology",
-            "resolved",
-            "电台公开致谢维修志愿者",
-            "发射设备修复后，电台向帮忙排查线路的志愿者致谢，旧城区又听见了熟悉的信号。",
-            ("dana", "sei"),
-        ),
-    ),
-    9: (
-        PublicWorldEvent(
-        "vending_network_glitch_day_9",
-        "technology",
-        "active",
-        "自动售货网络出现短暂故障",
-        "多处终端无法完成小额支付，运营方表示正在回滚昨晚的系统更新。",
-        ("sei", "dorothy"),
-        ),
-        PublicWorldEvent(
-            "vending_refund_queue_day_9",
-            "technology",
-            "developing",
-            "自动售货机开始处理重复扣款",
-            "运营方开放了线上退款登记，几家店的顾客还在核对自己的付款记录。",
-            ("sei", "alma"),
-        ),
-        PublicWorldEvent(
-            "corner_terminal_manual_day_9",
-            "local",
-            "resolved",
-            "街角商户暂时改用人工收款",
-            "支付网络恢复前，几家小店把零钱盒重新放回柜台，交易速度慢了一些。",
-            ("dana", "dorothy"),
-        ),
-    ),
-    10: (
-        PublicWorldEvent(
-        "night_market_late_hours_day_10",
-        "economy",
-        "active",
-        "夜间市场试行延长营业",
-        "市场管理方把关门时间推迟一小时，摊主将根据客流决定是否长期保留。",
-        ("dana", "alma"),
-        ),
-        PublicWorldEvent(
-            "night_market_vendor_vote_day_10",
-            "economy",
-            "developing",
-            "夜市摊主开始讨论新的收摊时间",
-            "延长营业让客流变多，也让补货和回家时间变得更难安排，摊主准备投票决定是否继续。",
-            ("dana", "stella"),
-        ),
-        PublicWorldEvent(
-            "late_market_cleanup_day_10",
-            "local",
-            "active",
-            "夜市加派了收摊后的清洁班次",
-            "市场管理方试着解决延长营业带来的垃圾和噪音问题，附近居民正在观察效果。",
-            ("alma", "dorothy"),
-        ),
-    ),
-    11: (
-        PublicWorldEvent(
-        "district_safety_notice_day_11",
-        "security",
-        "developing",
-        "治安部门发布夜间出行提醒",
-        "公告建议居民避开几处临时施工路段，巡逻队将在收摊时段增加巡查。",
-        ("stella", "sei"),
-        ),
-        PublicWorldEvent(
-            "district_patrol_shift_day_11",
-            "security",
-            "active",
-            "巡逻队调整了旧城区的夜间班次",
-            "新的班次覆盖了几条人流较少的街道，商户收到通知后开始重新安排打烊时间。",
-            ("sei", "dana"),
-        ),
-        PublicWorldEvent(
-            "night_route_lighting_day_11",
-            "security",
-            "resolved",
-            "两条夜间路线换上了临时照明",
-            "施工路段的照明设备已经补齐，居民仍被建议不要在封闭区域逗留。",
-            ("stella", "alma"),
-        ),
-    ),
-    12: (
-        PublicWorldEvent(
-        "community_gallery_move_day_12",
-        "culture",
-        "resolved",
-        "社区艺术展更换临时展厅",
-        "原展厅维修期间，展品移至旧城区的小型画廊，开放时间保持不变。",
-        ("dorothy", "stella"),
-        ),
-        PublicWorldEvent(
-            "community_gallery_late_show_day_12",
-            "culture",
-            "active",
-            "社区画廊试着延长展览时间",
-            "临时展厅的空间不大，主办方却想让下班后赶来的人也能看完这次展览。",
-            ("dorothy", "alma"),
-        ),
-        PublicWorldEvent(
-            "old_town_artist_meet_day_12",
-            "culture",
-            "developing",
-            "旧城区画廊安排了小型见面会",
-            "展览搬迁后，几位参展者决定在新场地聊聊作品和这次临时改变。",
-            ("stella", "dana"),
-        ),
-    ),
-}
-
-
-def select_scheduled_public_event(
-    day: int,
-    seed: int,
-    *,
-    version: str = SCHEDULED_PUBLIC_EVENT_VERSION,
-) -> PublicWorldEvent | None:
-    """Choose one public event using a stable, versioned world seed.
-
-    Python's ``hash`` is intentionally process-randomized, so the selection
-    uses SHA-256 over the explicit version, seed, and day instead.  Keeping
-    this function pure makes event selection easy to test and replay.
-    """
-
-    if isinstance(day, bool) or not isinstance(day, int) or day < 1:
-        raise ValueError("day must be a positive integer")
-    if isinstance(seed, bool) or not isinstance(seed, int):
-        raise ValueError("seed must be an integer")
-    if not isinstance(version, str) or not version:
-        raise ValueError("version must be a non-empty string")
-    candidates = _SCHEDULED_PUBLIC_EVENTS.get(day, ())
-    if not candidates:
-        return None
-    material = f"{version}\0{seed}\0{day}".encode("utf-8")
-    digest = hashlib.sha256(material).digest()
-    index = int.from_bytes(digest[:8], "big") % len(candidates)
-    return candidates[index]
 
 
 class WorldSceneService:
@@ -489,6 +140,7 @@ class WorldSceneService:
         self.prefetch_days = prefetch_days
         self.experience_mode = experience_mode
         self.allow_provider_fallback = allow_provider_fallback
+        self._dialogue = scene_dialogue.SceneDialogue(experience_mode, self._report_error)
         self._lock = threading.RLock()
         # Only provider-backed builds serialize behind network I/O. Scene
         # requests and the worker registry must never take that lock.
@@ -525,265 +177,6 @@ class WorldSceneService:
         self, store: WorldStore, provider: ModelProvider
     ) -> SimulationEngine:
         return create_demo_world(store, provider, seed=self.seed)
-
-    @staticmethod
-    def _participants(event: Mapping[str, Any]) -> tuple[str, str]:
-        event_id = int(event["event_id"])
-        raw_actor = event.get("actor_id")
-        payload = event.get("payload")
-        affected_agents = (
-            payload.get("affected_agents")
-            if isinstance(payload, Mapping)
-            else event.get("affected_agents")
-        )
-        if raw_actor not in _AGENT_IDS and isinstance(affected_agents, (list, tuple)):
-            affected = [item for item in affected_agents if item in _AGENT_IDS]
-            if affected:
-                raw_actor = affected[0]
-        actor = raw_actor if raw_actor in _AGENT_IDS else "dana"
-        raw_target = event.get("target_id")
-        if raw_target not in _AGENT_IDS and isinstance(affected_agents, (list, tuple)):
-            affected = [item for item in affected_agents if item in _AGENT_IDS and item != actor]
-            if affected:
-                raw_target = affected[0]
-        if raw_target in _AGENT_IDS and raw_target != actor:
-            return actor, str(raw_target)
-        candidates = [item for item in _AGENT_IDS if item != actor]
-        return actor, candidates[event_id % len(candidates)]
-
-    @staticmethod
-    def _event_premise(
-        event: Mapping[str, Any], display_names: Mapping[str, str], current_tick: int
-    ) -> str:
-        actor_id, target_id = WorldSceneService._participants(event)
-        actor = display_names.get(actor_id, actor_id.title())
-        target = display_names.get(target_id, target_id.title())
-        event_type = str(event.get("event_type", "world_event"))
-        payload = event.get("payload")
-        details = payload if isinstance(payload, Mapping) else {}
-
-        def safe_text(*keys: str, fallback: str = "") -> str:
-            """Return a short human-facing payload field, never an internal id."""
-
-            for key in keys:
-                value = details.get(key)
-                if not isinstance(value, str):
-                    continue
-                candidate = " ".join(value.split()).strip()
-                # Internal identifiers are deliberately not passed through to
-                # prompts or dialogue.  Reject the whole field if it contains
-                # a snake_case implementation token rather than trying to
-                # make a partial identifier sound conversational.
-                if not candidate or re.search(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", candidate):
-                    continue
-                return candidate[:96].rstrip()
-            return fallback
-
-        def safe_int(key: str, fallback: int) -> int:
-            try:
-                value = int(details.get(key, fallback))
-            except (TypeError, ValueError):
-                return fallback
-            return value
-
-        def with_public_context(text: str) -> str:
-            """Keep a day's public headline visible beside a private arc.
-
-            Character-story events remain the authoritative source event.  The
-            optional context is only a read-only observation supplied by the
-            day's public-world event, so it cannot mutate simulation state.
-            """
-
-            if event_type == "public_world_event":
-                return text
-            context = details.get("public_world_event_context")
-            if not isinstance(context, Mapping):
-                return text
-            headline = " ".join(str(context.get("headline", "")).split()).strip()
-            summary = " ".join(str(context.get("summary", "")).split()).strip()
-            if not headline:
-                return text
-            public_text = f"{headline}。{summary}".strip("。 ")
-            return f"{text} 城里还传来消息：{public_text}。"[:400]
-
-        if event_type == "public_world_event":
-            if details:
-                headline = str(details.get("headline", "城市出现了新的公开消息。"))
-                summary = str(details.get("summary", ""))
-                return f"{headline}。{summary}".strip()
-        if event_type == "character_story_stage":
-            facts = safe_text("facts", "summary", fallback="一件还没有结论的事")
-            return with_public_context(facts)
-        templates = {
-            "worked": f"{actor}刚结束工作并拿到{safe_int('wage', 120)}信用点，来酒吧向{target}说起这笔收入打算怎么用。",
-            "rested": f"{actor}在家休息了{safe_int('duration_minutes', 60)}分钟后遇到{target}，正在考虑今晚要不要改变原定安排。",
-            "travelled": f"{actor}从{safe_text('location', fallback='市中心')}赶到酒吧，在吧台碰见{target}，需要解释为什么临时改了路线。",
-            "message_sent": f"{actor}刚给{target}发了一条消息，今晚想当面确认对方是否会按消息里的安排行动。",
-            "talked": f"{actor}和{target}正在核对上一轮谈话里提到的具体安排，双方还没有确认谁先行动。",
-            "bar_visited": f"{actor}来到仍在营业的 VA-11 Hall-A，正好遇见{target}。",
-            "invitation_created": f"{actor}刚邀请{target}去{safe_text('location', fallback='酒吧附近')}见面，今晚想确认对方是否答应。",
-            "invitation_kept": f"{actor}和{target}按约在{safe_text('location', fallback='酒吧')}碰面，需要决定接下来是否继续这次安排。",
-            "invitation_declined": f"{actor}和{target}正在处理一次被拒绝的见面邀请，以及它对双方关系的影响。",
-            "promise_made": f"{actor}答应在{safe_int('due_tick', current_tick + 60)}前为{target}做一件事，今晚想确认具体期限。",
-            "promise_fulfilled": f"{actor}已经完成答应{target}的安排，正在说明结果和下一步。",
-            "promise_broken": f"{actor}没有完成答应{target}的安排，今晚必须解释失约原因。",
-            "story_arc_resolved": f"{actor}和{target}刚把一段关系中的进展推进到结果，正在讨论是否继续联系。",
-            # goal_id is an internal key; a public goal label may be used if
-            # supplied, otherwise keep the spoken premise generic.
-            "goal_completed": f"{actor}完成了{safe_text('goal_name', 'goal_label', fallback='工作目标')}，今晚要告诉{target}这会怎样改变下一步计划。",
-            "goal_created": f"{actor}设定了{safe_text('goal_name', 'goal_label', fallback='新的工作目标')}，想听{target}对执行办法的看法。",
-        }
-        if event_type in templates:
-            return with_public_context(templates[event_type])
-
-        # Unknown event types are implementation details, not dialogue. Use
-        # an explicitly public field when one exists, otherwise describe the
-        # social situation without exposing the event key.
-        detail = safe_text(
-            "headline", "summary", "subject", "description", "detail", "location"
-        )
-        if detail:
-            return with_public_context(f"{actor}想和{target}当面确认一件事：{detail}。")
-        return with_public_context(f"{actor}和{target}刚碰到一件需要当面确认的事，今晚想把话说清楚。")
-
-    @classmethod
-    def _narrative_perspective(
-        cls,
-        event: Mapping[str, Any],
-        customer: str,
-        display_names: Mapping[str, str],
-        current_tick: int,
-    ) -> NarrativePerspective:
-        """Translate world state into the customer's immediate problem.
-
-        The public event is useful as canon, but its headline is not dialogue.
-        This layer gives each customer a concrete stake and a decision they
-        can actually bring to the bar.
-        """
-
-        name = display_names.get(customer, customer.title())
-
-        def safe_narrative(value: Any, fallback: str) -> str:
-            # Provider-sourced fields may contain control characters or grow
-            # beyond the bounded story-node topic contract. Normalize them at
-            # the boundary while keeping StoryGraphNode validation strict.
-            text = " ".join(str(value or "").split()).strip()
-            text = "".join(char if ord(char) >= 32 else " " for char in text)
-            text = " ".join(text.split()).strip()
-            return (text or fallback)[:240]
-
-        event_type = str(event.get("event_type", "world_event"))
-        raw_payload = event.get("payload")
-        details = raw_payload if isinstance(raw_payload, Mapping) else event
-        event_key = str(details.get("event_key", ""))
-        if event_type == "character_story_stage":
-            facts = cls._clean_story_text(details.get("facts"), "一件还没有说完的事")
-            stake = cls._clean_story_text(details.get("stake"), "这件事已经影响到今晚的安排。")
-            stance = cls._clean_story_text(details.get("stance"), "我还没想好该怎么处理。")
-            question = cls._clean_story_text(details.get("choice"), "现在要不要先做个决定？")
-            follow_up = cls._clean_story_text(details.get("follow_up"), "这件事还会继续影响之后的安排。")
-            title = cls._clean_story_text(details.get("title"), "今晚要谈的事")
-            public_context = details.get("public_world_event_context")
-            if isinstance(public_context, Mapping):
-                headline = cls._clean_story_text(public_context.get("headline"), "")
-                summary = cls._clean_story_text(public_context.get("summary"), "")
-                if headline:
-                    facts = f"{facts} 城里还传来消息：{headline}。{summary}"[:240]
-            return NarrativePerspective(
-                safe_narrative(facts, "一件还没有说完的事"),
-                safe_narrative(f"{stake} {stance}", "这件事已经影响到今晚的安排。"),
-                safe_narrative(f"{question} 后续：{follow_up}", "现在要不要先做个决定？"),
-                safe_narrative(title, "今晚要谈的事"),
-                cls._short_event_topic(safe_narrative(title, "今晚要谈的事"), 18),
-            )
-        day_one = {
-            ("alma", "city_news_day_1_transit"): (
-                "明早去见客户的路线临时改了，我得在改期和绕远路之间选一个。",
-                "这会不会让客户以为我又迟到了。",
-                "明早到底改路线，还是干脆把见面往后挪？",
-                "路线",
-            ),
-            ("sei", "city_news_day_1_night_market"): (
-                "夜市重新开了几摊，明晚接人的路线上会多出一大段人流。",
-                "人一多，护送就不能再照原来的路线走。",
-                "我是换一条路，还是提前出发避开人群？",
-                "夜市",
-            ),
-            ("dorothy", "city_news_day_1_weather"): (
-                "雨停得比预报早，可我原定的约见已经被积水拖延了。",
-                "再改一次时间，可能就会让对方觉得我在敷衍。",
-                "这次约见要不要恢复，还是继续往后推？",
-                "约见",
-            ),
-        }
-        selected = day_one.get((customer, event_key))
-        if selected is not None:
-            topic, stake, question, anchor = selected
-            short_topics = {
-                "alma": "明早见客户的安排",
-                "sei": "明晚那条接人路线",
-                "dorothy": "那场被积水耽误的约见",
-            }
-            return NarrativePerspective(
-                safe_narrative(topic, "今晚要谈的事"),
-                safe_narrative(stake, "这件事已经影响到今晚的安排。"),
-                safe_narrative(question, "现在要不要先做个决定？"),
-                safe_narrative(short_topics.get(customer, anchor), "今晚要谈的事"),
-                cls._short_event_topic(safe_narrative(anchor, "今晚要谈的事"), 18),
-            )
-
-        category = str(details.get("category", "local"))
-        category_topics = {
-            "city": ("城里的交通变化已经影响到我的安排", "改路线还是改时间"),
-            "security": ("最近的安保变化让我不能照原计划行动", "冒险照旧，还是先换个方案"),
-            "technology": ("这次技术故障正好卡在我的工作安排上", "等它恢复，还是先找替代办法"),
-            "health": ("这条健康消息让我得重新安排一次见面", "照原计划去，还是先推迟"),
-            "economy": ("这阵子的生意变化已经碰到我的收入安排", "先保住眼前的事，还是押下一步"),
-            "culture": ("这件城里的新鲜事打乱了我原来的约定", "顺着变化走，还是按原计划"),
-            "local": ("今天的变化正好撞上我手头的一件事", "现在处理，还是等情况明朗一点"),
-        }
-        base, choice = category_topics.get(category, category_topics["local"])
-        if event_type != "public_world_event":
-            topic = cls._event_premise(event, display_names, current_tick)
-            topic = f"{name}得处理一件已经影响到自己安排的事：{cls._short_event_topic(topic, 48)}。"
-        else:
-            headline = cls._short_event_topic(str(details.get("headline", "")), 24)
-            if category == "city" and headline:
-                topic = f"{headline}已经打乱我的安排，今晚得在改路线和改期之间选一个。"
-            else:
-                topic = f"{base}，今晚得先决定下一步。"
-        stake = f"这件事已经影响到{name}今晚的安排，不能只当成闲聊。"
-        question = f"{choice}？"
-        anchor = cls._short_event_topic(topic, 18)
-        safe_topic = safe_narrative(topic, "今晚要谈的事")
-        safe_stake = safe_narrative(stake, "这件事已经影响到今晚的安排。")
-        safe_question = safe_narrative(question, "现在要不要先做个决定？")
-        safe_anchor = cls._short_event_topic(safe_narrative(anchor, "今晚要谈的事"), 18)
-        return NarrativePerspective(
-            safe_topic,
-            safe_stake,
-            safe_question,
-            cls._short_event_topic(safe_topic, 32),
-            safe_anchor,
-        )
-
-    @staticmethod
-    def _clean_story_text(value: Any, fallback: str) -> str:
-        text = " ".join(str(value or "").split()).strip()
-        if not text or re.search(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", text):
-            return fallback
-        return text[:240]
-
-    @classmethod
-    def _perspective_for_event(
-        cls, event: Mapping[str, Any], display_names: Mapping[str, str], current_tick: int
-    ) -> NarrativePerspective:
-        return cls._narrative_perspective(
-            event,
-            cls._customer(cls._participants(event)),
-            display_names,
-            current_tick,
-        )
 
     @staticmethod
     def _record_scene_validation_fallback(
@@ -871,7 +264,7 @@ class WorldSceneService:
             "allowed_categories": sorted(
                 {"city", "security", "technology", "health", "culture", "economy", "local"}
             ),
-            "allowed_agents": list(_AGENT_IDS),
+            "allowed_agents": list(narrative.AGENT_IDS),
             "recent_events": recent[-8:],
         }
 
@@ -1408,12 +801,12 @@ class WorldSceneService:
                 if index < len(events)
                 else None
             )
-            perspective = self._perspective_for_event(event, display_names, source_tick)
+            perspective = narrative.perspective_for_event(event, display_names, source_tick)
             topic = perspective.event_topic
-            customer = self._customer(self._participants(event))
+            customer = narrative.customer(narrative.participants(event))
             order = daily_order_for_customer(customer, int(event["event_id"]), day_index, used_flavors)
             used_flavors.add(order.preference_tags[0])
-            arrival_scene = self._generated_scene(
+            arrival_scene = self._dialogue.arrival(
                 event,
                 display_names,
                 source_tick,
@@ -1446,14 +839,14 @@ class WorldSceneService:
             )
             for category in ServiceCategory:
                 result = self._candidate_result(order, category)
-                result_topic = self._result_premise(
+                result_topic = scene_dialogue.result_premise(
                     order,
                     result,
                     topic,
                     perspective.personal_stake,
                     perspective.unresolved_question,
                 )
-                reaction = self._generated_reaction(
+                reaction = self._dialogue.reaction(
                     order,
                     result,
                     int(event["event_id"]),
@@ -1515,250 +908,6 @@ class WorldSceneService:
             ),
         }
         return ScenePackage(f"{kind}_day_{day_index}", scenes[kind])
-
-    @staticmethod
-    def _validate_dialogue_scene_flow(
-        scene: ScenePackage,
-        *,
-        scene_type: str,
-        customer_id: str | None = None,
-    ) -> ScenePackage:
-        """Enforce the small speaker/beat contracts used by vanilla-like scenes."""
-
-        speakers = [line.speaker_id for line in scene.lines]
-        if any(line.speaker_id is None for line in scene.lines):
-            raise ValueError("dialogue scene contained an environment line")
-        if scene_type == "pre_opening":
-            if (
-                customer_id is not None
-                or scene.order is not None
-                or speakers != ["dana", "jill", "dana", "jill"]
-            ):
-                raise ValueError("pre-opening dialogue structure was invalid")
-        elif scene_type == "arrival_order":
-            expected = [customer_id, "jill", customer_id, "jill", customer_id, "jill"]
-            if scene.order is None or customer_id is None or speakers != expected:
-                raise ValueError("arrival dialogue structure was invalid")
-            if scene.lines[-2].speaker_id != customer_id or scene.lines[-2].text != scene.order.display_text:
-                raise ValueError("arrival dialogue did not place the order as a beat")
-        elif scene_type == "service_reaction":
-            expected = [customer_id, "jill", customer_id, customer_id]
-            if scene.order is not None or customer_id is None or speakers != expected:
-                raise ValueError("reaction dialogue structure was invalid")
-            if not scene.lines[-1].text.startswith("我先走了"):
-                raise ValueError("reaction dialogue closing beat was invalid")
-        else:
-            raise ValueError("dialogue scene type was invalid")
-        return scene
-
-    @staticmethod
-    def _event_anchor_terms(event_topic: str) -> tuple[str, ...]:
-        """Return concrete two-character terms usable as dialogue anchors."""
-
-        terms: list[str] = []
-        current = ""
-        def add_run(value: str) -> None:
-            # Short n-grams let a natural paraphrase keep an anchor without
-            # requiring the provider to repeat the whole premise verbatim.
-            for size in (4, 3, 2):
-                terms.extend(value[index : index + size] for index in range(len(value) - size + 1))
-
-        for character in event_topic:
-            if "\u4e00" <= character <= "\u9fff":
-                current += character
-                continue
-            if len(current) >= 2:
-                add_run(current)
-            current = ""
-        if len(current) >= 2:
-            add_run(current)
-        ignored = {
-            "具体",
-            "事情",
-            "安排",
-            "影响",
-            "今晚",
-            "正在",
-            "来到",
-            "酒吧",
-            "城市",
-            "顾客",
-            "角色",
-            "需要",
-            "必须",
-            "这件",
-            "一个",
-            "不能",
-            "今晚",
-            "个人",
-            "具体",
-        }
-        return tuple(dict.fromkeys(term for term in terms if term not in ignored))
-
-    @classmethod
-    def _scene_mentions_event(cls, scene: ScenePackage, event_topic: str) -> bool:
-        terms = cls._event_anchor_terms(event_topic)
-        if not terms:
-            return True
-        text = "".join(line.text for line in scene.lines)
-        return any(term in text for term in terms)
-
-    @staticmethod
-    def _short_event_topic(event_topic: str | None, limit: int = 36) -> str:
-        """Keep one concrete event clause short enough for a dialogue line."""
-
-        topic = " ".join(str(event_topic or "").split()).strip()
-        if not topic:
-            return "今晚的具体打算"
-        topic = re.split(r"[。！？!?；;]", topic, maxsplit=1)[0].strip()
-        if len(topic) > limit:
-            topic = topic[:limit].rstrip("，,：: ")
-        return topic or "今晚的具体打算"
-
-    @staticmethod
-    def _concise_event_clause(
-        event: Mapping[str, Any], display_names: Mapping[str, str], event_topic: str
-    ) -> str:
-        """Turn a world event into one short spoken clause for local fallback."""
-
-        details = event.get("payload")
-        if isinstance(details, Mapping):
-            headline = str(details.get("headline", "")).strip()
-            if headline:
-                return headline[:48]
-        actor_id, target_id = WorldSceneService._participants(event)
-        actor = display_names.get(actor_id, actor_id.title())
-        target = display_names.get(target_id, target_id.title())
-        clauses = {
-            "worked": f"{actor}刚下班",
-            "rested": f"{actor}刚休息过",
-            "travelled": f"{actor}临时改了路线",
-            "message_sent": f"{actor}发给{target}的消息",
-            "talked": f"{actor}和{target}刚谈过的安排",
-            "invitation_created": f"{actor}发给{target}的邀约",
-            "invitation_kept": f"{actor}和{target}约好的见面",
-            "invitation_declined": f"{actor}拒绝{target}的那次邀约",
-            "promise_made": f"{actor}答应{target}的事",
-            "promise_fulfilled": f"{actor}已经替{target}办妥的事",
-            "promise_broken": f"{actor}没能替{target}办成的事",
-        }
-        return clauses.get(str(event.get("event_type", "")), event_topic[:48])
-
-    @staticmethod
-    def _local_pre_opening_scene(day_index: int) -> ScenePackage:
-        return WorldSceneService._validate_dialogue_scene_flow(
-            local_dialogue.opening(day_index), scene_type="pre_opening"
-        )
-
-    def _generated_pre_opening_scene(
-        self,
-        day_index: int,
-        event: Mapping[str, Any],
-        display_names: Mapping[str, str],
-        current_tick: int,
-        engine: SimulationEngine,
-        provider: ModelProvider,
-    ) -> ScenePackage:
-        """Generate the pre-opening exchange from the day's concrete event."""
-
-        if self.experience_mode == "local":
-            return self._local_pre_opening_scene(day_index)
-
-        event_topic = self._event_premise(event, display_names, current_tick)
-        event_clause = self._concise_event_clause(event, display_names, event_topic)
-        scene_id = f"pre_opening_day_{day_index}"
-        fallback = ScenePackage(
-            scene_id,
-            (
-                SceneLine(
-                    "preopen_1",
-                    "dana",
-                    SPEAKER_PORTRAITS["dana"],
-                    "neutral",
-                    f"今天外面都在谈{event_clause}。",
-                ),
-                SceneLine(
-                    "preopen_2",
-                    "jill",
-                    None,
-                    "neutral",
-                    "总会有人来这里把后半段说完。",
-                ),
-            ),
-        )
-        generator = getattr(provider, "generate_dialogue_line", None)
-        player_generator = getattr(provider, "generate_player_dialogue_line", None)
-        if not callable(generator) or not callable(player_generator):
-            return fallback
-        premise = (
-            f"开店前，Dana 和 Jill 谈起一个具体的城市近况：{event_topic}。"
-            "不要谈检查、库存、灯光、开门步骤或点唱机。"
-        )
-        direction = self._scene_direction(
-            "pre_opening",
-            "从当天具体事件自然开口，短暂交换看法，不做开店说明",
-            event_topic,
-            shift_phase="pre_opening",
-            event_topic=event_topic,
-            personal_stake="这条消息会影响酒吧今晚听到的谈话",
-            unresolved_question="客人会不会带来更确切的消息",
-        )
-        transcript: list[DialogueUtterance] = []
-        try:
-            dana_context = DialogueTurnContext(
-                scene_id, 0, 4, premise,
-                engine.context_for_agent(current_tick, "dana"),
-                ("dana", "jill"), tuple(transcript), None, direction,
-            )
-            dana_proposed = generator(dana_context)
-            dana = validate_dialogue_output(
-                {"expression_id": dana_proposed.expression_id, "text": dana_proposed.text},
-                dana_context,
-            )
-            transcript.append(DialogueUtterance("dana", dana.text))
-            jill_context = PlayerDialogueTurnContext(
-                scene_id, 1, 4, premise, ("dana", "jill"), tuple(transcript), None, direction,
-            )
-            jill_proposed = player_generator(jill_context)
-            jill = validate_player_dialogue_output(
-                {"expression_id": jill_proposed.expression_id, "text": jill_proposed.text},
-                jill_context,
-            )
-            transcript.append(DialogueUtterance("jill", jill.text))
-            dana_context = DialogueTurnContext(
-                scene_id, 2, 4, premise,
-                engine.context_for_agent(current_tick, "dana"),
-                ("dana", "jill"), tuple(transcript), None, direction,
-            )
-            dana2_proposed = generator(dana_context)
-            dana2 = validate_dialogue_output(
-                {"expression_id": dana2_proposed.expression_id, "text": dana2_proposed.text},
-                dana_context,
-            )
-            transcript.append(DialogueUtterance("dana", dana2.text))
-            jill_context = PlayerDialogueTurnContext(
-                scene_id, 3, 4, premise, ("dana", "jill"), tuple(transcript), None, direction,
-            )
-            jill2_proposed = player_generator(jill_context)
-            jill2 = validate_player_dialogue_output(
-                {"expression_id": jill2_proposed.expression_id, "text": jill2_proposed.text},
-                jill_context,
-            )
-            generated = ScenePackage(
-                scene_id,
-                (
-                    SceneLine("preopen_1", "dana", SPEAKER_PORTRAITS["dana"], dana.expression_id, dana.text),
-                    SceneLine("preopen_2", "jill", None, "neutral", jill.text),
-                    SceneLine("preopen_3", "dana", SPEAKER_PORTRAITS["dana"], dana2.expression_id, dana2.text),
-                    SceneLine("preopen_4", "jill", None, "neutral", jill2.text),
-                ),
-            )
-            self._validate_dialogue_scene_flow(generated, scene_type="pre_opening")
-            if self._scene_mentions_event(generated, event_topic):
-                return generated
-        except Exception as exc:
-            self._report_error("pre-opening dialogue generation", exc)
-        return fallback
 
     @staticmethod
     def _ready_graph(record: Mapping[str, Any] | None) -> DailyStoryGraph | None:
@@ -1892,638 +1041,6 @@ class WorldSceneService:
             store.set_meta("shift_phase", _SHIFT_PHASE_PLAYING)
 
     @staticmethod
-    def _customer(participants: tuple[str, str]) -> str:
-        if participants[0] == "dana":
-            return participants[1]
-        return participants[0]
-
-    @staticmethod
-    def _scene_direction(
-        scene_type: str,
-        beat: str,
-        topic: str,
-        *,
-        relationship_tone: str = "熟人之间接话直接，保留各自的脾气和距离",
-        unresolved_threads: tuple[str, ...] = (),
-        avoid_patterns: tuple[str, ...] = (),
-        shift_phase: str | None = None,
-        music_policy: str | None = None,
-        break_save: str | None = None,
-        event_topic: str | None = None,
-        personal_stake: str | None = None,
-        unresolved_question: str | None = None,
-    ) -> SceneDirection:
-        from .lore import scene_direction_metadata, scene_direction_rules
-
-        metadata = scene_direction_metadata(scene_type)
-        if shift_phase is not None:
-            phase_metadata = scene_direction_metadata(shift_phase)
-            metadata = {
-                "shift_phase": shift_phase,
-                "music_policy": music_policy or phase_metadata["music_policy"],
-                "break_save": break_save or phase_metadata["break_save"],
-            }
-
-        return SceneDirection(
-            scene_type,
-            beat,
-            topic[:240],
-            relationship_tone,
-            unresolved_threads,
-            avoid_patterns
-            or (
-                "欢迎光临",
-                "请稍等",
-                "我先找个位置坐",
-                "吧台一直在这儿",
-                "音乐不错",
-                "今晚应该会更热闹",
-            ),
-            scene_direction_rules(scene_type),
-            shift_phase or metadata["shift_phase"],
-            music_policy or metadata["music_policy"],
-            break_save or metadata["break_save"],
-            event_topic or topic,
-            personal_stake or relationship_tone,
-            unresolved_question or (unresolved_threads[0] if unresolved_threads else topic),
-        )
-
-    @staticmethod
-    def _fallback_scene(
-        event: Mapping[str, Any],
-        display_names: Mapping[str, str],
-        current_tick: int,
-        *,
-        order: DrinkOrder | None = None,
-        scene_id: str | None = None,
-        event_topic: str | None = None,
-        perspective: NarrativePerspective | None = None,
-    ) -> ScenePackage:
-        event_id = int(event["event_id"])
-        participants = WorldSceneService._participants(event)
-        customer = WorldSceneService._customer(participants)
-        order = order or order_for_customer(customer, event_id)
-        perspective = perspective or (
-            WorldSceneService._perspective_for_event(event, display_names, current_tick)
-            if event_topic is None
-            else None
-        )
-        topic = (
-            perspective.short_topic
-            if perspective is not None
-            else WorldSceneService._short_event_topic(event_topic)
-        )
-        event_opening = (
-            perspective.event_topic
-            if perspective is not None
-            else (
-                f"我过来时也听见有人提到{topic}。"
-                if event_topic
-                else "刚才路上听到点事，我想找个人聊聊。"
-            )
-        )
-        event_opening = WorldSceneService._short_event_topic(event_opening, 72)
-        arrival_topic = (
-            perspective.short_topic
-            if perspective is not None
-            else topic
-        )
-        lines = (
-            SceneLine(
-                "fallback_1",
-                customer,
-                SPEAKER_PORTRAITS[customer],
-                "neutral",
-                event_opening,
-            ),
-            SceneLine(
-                "fallback_2",
-                "jill",
-                None,
-                "neutral",
-                WorldSceneService._arrival_jill_line(customer, arrival_topic),
-            ),
-            SceneLine(
-                "fallback_3",
-                customer,
-                SPEAKER_PORTRAITS[customer],
-                "neutral",
-                order.display_text,
-            ),
-        )
-        return ScenePackage(scene_id or f"world_event_{event_id}", lines, order=order)
-
-    @staticmethod
-    def _arrival_jill_line(customer: str, topic: str) -> str:
-        """Give Jill a character-specific first response to the customer's problem."""
-
-        lines = {
-            "alma": "路线又改了？先点杯喝的，别急着替明天发愁。",
-            "sei": "人一多，原来的路就不保险了。先喝点什么？",
-            "dorothy": "约见被积水拖住了？先来杯，别站着跟天气较劲。",
-            "stella": "听起来不像一句抱怨就能解决。先喝点什么？",
-            "dana": "又有安排卡在一起了？先坐下，把话说清楚。",
-        }
-        return lines.get(customer, f"{topic}先放一放。你想喝点什么？")
-
-    def _generated_scene(
-        self,
-        event: Mapping[str, Any],
-        display_names: Mapping[str, str],
-        current_tick: int,
-        engine: SimulationEngine | None,
-        *,
-        order: DrinkOrder | None = None,
-        scene_id: str | None = None,
-        shift_phase: str = "first_half",
-        validation_fallback_reporter: Callable[[str], None] | None = None,
-    ) -> ScenePackage:
-        if self.experience_mode == "local":
-            event_id = int(event["event_id"])
-            customer = self._customer(self._participants(event))
-            return local_dialogue.arrival(order or order_for_customer(customer, event_id), scene_id)
-        provider = engine.provider if engine is not None else None
-        generator = getattr(provider, "generate_dialogue_line", None)
-        player_generator = getattr(provider, "generate_player_dialogue_line", None)
-        if engine is None or not callable(generator) or not callable(player_generator):
-            perspective = self._perspective_for_event(event, display_names, current_tick)
-            return self._fallback_scene(
-                event,
-                display_names,
-                current_tick,
-                scene_id=scene_id,
-                order=order,
-                perspective=perspective,
-            )
-
-        event_id = int(event["event_id"])
-        scene_id = scene_id or f"world_event_{event_id}"
-        participants = self._participants(event)
-        customer = self._customer(participants)
-        order = order or order_for_customer(customer, event_id)
-        public_participants = tuple(dict.fromkeys((*participants, "jill")))
-        # In the original scripts the order is a pause inside a longer
-        # conversation. Keep the generated scene to six short beats so the
-        # event is established before the fixed order line appears.
-        turn_count = 6
-        perspective = self._narrative_perspective(
-            event, customer, display_names, current_tick
-        )
-        event_topic = perspective.event_topic
-        personal_stake = perspective.personal_stake
-        unresolved_question = perspective.unresolved_question
-        customer_decision_context = engine.context_for_agent(current_tick, customer)
-        memory_hint = self._dialogue_memory_hint(customer_decision_context)
-        premise = (
-            f"营业中的事件：{event_topic} "
-            f"个人利害：{personal_stake}。"
-        )
-        if memory_hint:
-            premise += f" 角色记得：{memory_hint}。"
-        premise = premise[:220]
-        unresolved_threads = (unresolved_question, "顾客还没有说出下一步打算")
-        direction_kwargs = {
-            "unresolved_threads": unresolved_threads,
-            "shift_phase": shift_phase,
-            "event_topic": event_topic,
-            "personal_stake": personal_stake,
-            "unresolved_question": unresolved_question,
-        }
-        transcript: list[DialogueUtterance] = []
-
-        def customer_line(turn_index: int, beat: str) -> DialogueUtterance:
-            context = DialogueTurnContext(
-                scene_id,
-                turn_index,
-                turn_count,
-                premise,
-                customer_decision_context,
-                public_participants,
-                tuple(transcript),
-                None,
-                self._scene_direction("arrival_order", beat, event_topic, **direction_kwargs),
-            )
-            proposed = generator(context)
-            return validate_dialogue_output(
-                {"expression_id": proposed.expression_id, "text": proposed.text}, context
-            )
-
-        def jill_line(turn_index: int, beat: str) -> DialogueUtterance:
-            context = PlayerDialogueTurnContext(
-                scene_id,
-                turn_index,
-                turn_count,
-                premise,
-                public_participants,
-                tuple(transcript),
-                None,
-                self._scene_direction("arrival_order", beat, event_topic, **direction_kwargs),
-            )
-            proposed = player_generator(context)
-            return validate_player_dialogue_output(
-                {"expression_id": proposed.expression_id, "text": proposed.text}, context
-            )
-
-        first = customer_line(0, "从一个具体异常或近况开口，不先谈酒")
-        transcript.append(DialogueUtterance(customer, first.text))
-        second = jill_line(1, "Jill 抓住事件中的一个词追问，不急着给建议")
-        transcript.append(DialogueUtterance("jill", second.text))
-        third = customer_line(2, "透露事件对自己、关系或今晚选择的实际影响")
-        transcript.append(DialogueUtterance(customer, third.text))
-        fourth = jill_line(3, "Jill 用干涩但具体的观察把谈话接回吧台节奏")
-        transcript.append(DialogueUtterance("jill", fourth.text))
-        transcript.append(DialogueUtterance(customer, order.display_text))
-        fifth = jill_line(5, "点单打断事件后，Jill 简短确认并留下稍后继续谈的钩子")
-        lines = (
-            SceneLine("dialogue_1", customer, SPEAKER_PORTRAITS[customer], first.expression_id, first.text),
-            SceneLine("dialogue_2", "jill", None, "neutral", second.text),
-            SceneLine("dialogue_3", customer, SPEAKER_PORTRAITS[customer], third.expression_id, third.text),
-            SceneLine("dialogue_4", "jill", None, "neutral", fourth.text),
-            SceneLine("dialogue_5", customer, SPEAKER_PORTRAITS[customer], "neutral", order.display_text),
-            SceneLine("dialogue_6", "jill", None, "neutral", fifth.text),
-        )
-        generated = ScenePackage(scene_id, lines, order=order)
-        self._validate_dialogue_scene_flow(
-            generated, scene_type="arrival_order", customer_id=customer
-        )
-        # A fluent but generic scene is worse than a short local fallback:
-        # the day's event must be audible in at least one displayed line.
-        if not self._scene_mentions_event(generated, perspective.anchor):
-            if validation_fallback_reporter is not None:
-                validation_fallback_reporter("missing_event_anchor")
-            return self._fallback_scene(
-                event,
-                display_names,
-                current_tick,
-                scene_id=scene_id,
-                order=order,
-                perspective=perspective,
-            )
-        return generated
-
-    @staticmethod
-    def _result_closing(result: ServiceResult) -> str:
-        return {
-            ServiceCategory.EXACT: "嗯，就是这个。",
-            ServiceCategory.ACCEPTABLE: "不是原来那杯，不过这个也不错。",
-            ServiceCategory.WRONG: "……Jill，这杯好像不太对。",
-            ServiceCategory.SPECIAL: "这个分量很有诚意。",
-        }[result.category]
-
-    @staticmethod
-    def _result_premise(
-        order: DrinkOrder,
-        result: ServiceResult,
-        event_topic: str | None = None,
-        personal_stake: str | None = None,
-        unresolved_question: str | None = None,
-    ) -> str:
-        meanings = {
-            ServiceCategory.EXACT: "Jill准确完成了点单",
-            ServiceCategory.ACCEPTABLE: "Jill做的不是原点单，但符合顾客公开偏好",
-            ServiceCategory.WRONG: "Jill端出的饮品没有满足点单",
-            ServiceCategory.SPECIAL: "Jill准确完成点单并做成了加大杯",
-        }
-        topic = event_topic or "刚才谈到的那件具体事情"
-        stake = personal_stake or "这件事对顾客今晚的选择有影响"
-        question = unresolved_question or "这件事还没有结论"
-        premise = (
-            f"吧台上的{result.beverage_name}只是对话中的短暂停顿；{topic}。"
-            f"{stake}。服务事实是：{meanings[result.category]}。"
-            f"饮品反应要简短，回到尚未解决的问题：{question}。"
-        )
-        # StoryGraphNode topics are deliberately bounded. Keep the beginning
-        # of the concrete premise (including the service fact) while avoiding
-        # provider/event text overrunning the graph schema.
-        return " ".join(premise.split())[:240].rstrip()
-
-    @staticmethod
-    def _fallback_reaction(
-        order: DrinkOrder,
-        result: ServiceResult,
-        service_event_id: int,
-        *,
-        scene_id: str | None = None,
-        event_topic: str | None = None,
-        personal_stake: str | None = None,
-        unresolved_question: str | None = None,
-    ) -> ScenePackage:
-        # Fallbacks are user-visible dialogue too. Keep a concise topic and
-        # an actual choice instead of repeating the complete event premise.
-        topic = WorldSceneService._fallback_topic_label(
-            order.customer_id, event_topic, unresolved_question
-        )
-        decision = WorldSceneService._fallback_decision_prompt(
-            order.customer_id, topic, personal_stake, unresolved_question
-        )
-        opening = {
-            ServiceCategory.EXACT: f"这杯{result.beverage_name}正合适。",
-            ServiceCategory.ACCEPTABLE: f"{result.beverage_name}？和我点的不一样，不过可以试试。",
-            ServiceCategory.WRONG: local_dialogue.wrong_drink_line(order, result),
-            ServiceCategory.SPECIAL: f"加大杯的{result.beverage_name}？今天这么大方？",
-        }[result.category]
-        jill_prefix = {
-            ServiceCategory.EXACT: "那就好。",
-            ServiceCategory.ACCEPTABLE: "先喝一口。",
-            ServiceCategory.WRONG: "抱歉，这杯不收钱。",
-            ServiceCategory.SPECIAL: "杯子大了。",
-        }[result.category]
-        jill_line = f"{jill_prefix}{decision}"
-        closing = WorldSceneService._fallback_departure(
-            order.customer_id, topic, personal_stake, service_event_id
-        )
-        lines = (
-            SceneLine(
-                "fallback_1",
-                order.customer_id,
-                SPEAKER_PORTRAITS[order.customer_id],
-                "neutral",
-                opening,
-            ),
-            SceneLine("fallback_2", "jill", None, "neutral", jill_line),
-            SceneLine(
-                "fallback_3",
-                order.customer_id,
-                SPEAKER_PORTRAITS[order.customer_id],
-                "neutral",
-                closing,
-            ),
-        )
-        return ScenePackage(scene_id or f"order_result_{service_event_id}", lines)
-
-    @staticmethod
-    def _fallback_topic_label(
-        customer: str, event_topic: str | None, unresolved_question: str | None
-    ) -> str:
-        """Reduce an event premise to the noun phrase people actually say."""
-
-        source = f"{event_topic or ''} {unresolved_question or ''}"
-        if customer == "alma":
-            if "客户" in source or "路线" in source or "交通" in source:
-                return "明早见客户的安排"
-            return "明早的安排"
-        if customer == "sei":
-            if "接人" in source or "护送" in source or "人流" in source or "路线" in source:
-                return "明晚那条接人路线"
-            return "明晚的安排"
-        if customer == "dorothy":
-            if "积水" in source or "约见" in source or "见面" in source:
-                return "那场被积水耽误的约见"
-            return "那场约见"
-        if customer == "stella":
-            return "刚才那件事"
-        if customer == "dana":
-            return "今晚的安排"
-        return WorldSceneService._short_event_topic(event_topic or unresolved_question)
-
-    @staticmethod
-    def _fallback_decision_prompt(
-        customer: str,
-        topic: str,
-        personal_stake: str | None,
-        unresolved_question: str | None,
-    ) -> str:
-        """Phrase the unresolved choice without echoing the full premise."""
-
-        source = f"{personal_stake or ''} {unresolved_question or ''}"
-        if customer == "alma":
-            if "客户" in source or "路线" in source or "交通" in source:
-                return f"{topic}，你准备绕过去，还是把见面改天？"
-            return f"{topic}，你打算怎么安排？"
-        if customer == "sei":
-            if "路线" in source or "护送" in source or "人流" in source:
-                return f"{topic}要换路，还是早点出发？"
-            return f"{topic}，你准备怎么处理？"
-        if customer == "dorothy":
-            if "约见" in source or "见面" in source or "时间" in source:
-                return f"{topic}还照原来的时间吗？"
-            return f"{topic}，你想好下一步了吗？"
-        return f"{topic}，你准备怎么处理？"
-
-    @staticmethod
-    def _fallback_departure(
-        customer: str, topic: str, personal_stake: str | None,
-        event_id: int = 0,
-    ) -> str:
-        """End the beat with a short, character-specific departure.
-
-        The event id is part of the durable scene identity, so selecting among
-        a few equivalent closers is deterministic while preventing every day
-        from ending with the same stock sentence.
-        """
-
-        variants = {
-            "alma": (
-                "我先走了，明早的安排我再算一遍。",
-                "我先走了，明早的路线我回去再捋捋。",
-                "我先走了，见面的事我今晚再确认。",
-            ),
-            "sei": (
-                "我先走了，今晚把路线重新排一下。",
-                "我先走了，接人的时间我再核对一遍。",
-                "我先走了，明早出发前我还得想想。",
-            ),
-            "dorothy": (
-                "我先走了，约见的时间我再确认一下。",
-                "我先走了，等对方回信再决定。",
-                "我先走了，这个约见我得重新排时间。",
-            ),
-            "stella": (
-                "我先走了，这件事我回去再想想。",
-                "我先走了，明天再看要不要开口。",
-                "我先走了，今晚先把这件事捋清楚。",
-            ),
-            "dana": (
-                "我先走了，今晚的安排我回去再想想。",
-                "我先走了，剩下的事明天再处理。",
-                "我先走了，回去把时间重新排一下。",
-            ),
-        }
-        choices = variants.get(customer, variants["dana"])
-        return choices[event_id % len(choices)]
-
-    def _generated_reaction(
-        self,
-        order: DrinkOrder,
-        result: ServiceResult,
-        service_event_id: int,
-        current_tick: int,
-        engine: SimulationEngine | None,
-        *,
-        scene_id: str | None = None,
-        shift_phase: str = "first_half",
-        event_topic: str | None = None,
-        personal_stake: str | None = None,
-        unresolved_question: str | None = None,
-    ) -> ScenePackage:
-        if self.experience_mode == "local":
-            return local_dialogue.reaction(order, result, service_event_id, scene_id)
-        provider = engine.provider if engine is not None else None
-        generator = getattr(provider, "generate_dialogue_line", None)
-        player_generator = getattr(provider, "generate_player_dialogue_line", None)
-        if engine is None or not callable(generator) or not callable(player_generator):
-            return self._fallback_reaction(
-                order,
-                result,
-                service_event_id,
-                scene_id=scene_id,
-                event_topic=event_topic,
-                personal_stake=personal_stake,
-                unresolved_question=unresolved_question,
-            )
-        scene_id = scene_id or f"order_result_{service_event_id}"
-        participants = (order.customer_id, "jill")
-        premise = self._result_premise(
-            order,
-            result,
-            event_topic,
-            personal_stake,
-            unresolved_question,
-        )
-        unresolved_threads = (
-            unresolved_question or "刚才谈到的事情还没有结论",
-            personal_stake or "这件事对顾客今晚的选择仍有影响",
-        )
-        customer_decision_context = engine.context_for_agent(
-            current_tick, order.customer_id
-        )
-        memory_hint = self._dialogue_memory_hint(customer_decision_context)
-        if memory_hint:
-            premise += f" 角色记得：{memory_hint}。"
-        premise = premise[:220]
-        customer_context = DialogueTurnContext(
-            scene_id,
-            0,
-            3,
-            premise,
-            customer_decision_context,
-            participants,
-            (),
-            result,
-            self._scene_direction(
-                "service_reaction",
-                "短暂确认出杯事实，然后回到人物正在处理的事件",
-                premise,
-                unresolved_threads=unresolved_threads,
-                shift_phase=shift_phase,
-                event_topic=event_topic,
-                personal_stake=personal_stake,
-                unresolved_question=unresolved_question,
-            ),
-        )
-        customer_proposed = generator(customer_context)
-        customer_draft = validate_dialogue_output(
-            {
-                "expression_id": customer_proposed.expression_id,
-                "text": customer_proposed.text,
-            },
-            customer_context,
-        )
-        transcript = [DialogueUtterance(order.customer_id, customer_draft.text)]
-        player_context = PlayerDialogueTurnContext(
-            scene_id,
-            1,
-            3,
-            premise,
-            participants,
-            tuple(transcript),
-            result,
-            self._scene_direction(
-                "service_reaction",
-                "Jill 用一句短话承认服务结果，再接回顾客刚才提到的事件细节",
-                premise,
-                unresolved_threads=unresolved_threads,
-                shift_phase=shift_phase,
-                event_topic=event_topic,
-                personal_stake=personal_stake,
-                unresolved_question=unresolved_question,
-            ),
-        )
-        player_proposed = player_generator(player_context)
-        player_draft = validate_player_dialogue_output(
-            {
-                "expression_id": player_proposed.expression_id,
-                "text": player_proposed.text,
-            },
-            player_context,
-        )
-        transcript.append(DialogueUtterance("jill", player_draft.text))
-        closing_context = DialogueTurnContext(
-            scene_id,
-            2,
-            3,
-            premise,
-            engine.context_for_agent(current_tick, order.customer_id),
-            participants,
-            tuple(transcript),
-            result,
-            self._scene_direction(
-                "service_reaction",
-                "回到事件的未解决问题，留下继续营业时可以再谈的具体钩子",
-                premise,
-                unresolved_threads=unresolved_threads,
-                shift_phase=shift_phase,
-                event_topic=event_topic,
-                personal_stake=personal_stake,
-                unresolved_question=unresolved_question,
-            ),
-        )
-        closing_proposed = generator(closing_context)
-        closing_draft = validate_dialogue_output(
-            {
-                "expression_id": closing_proposed.expression_id,
-                "text": closing_proposed.text,
-            },
-            closing_context,
-        )
-        generated = ScenePackage(
-            scene_id,
-            (
-                SceneLine(
-                    "dialogue_1",
-                    order.customer_id,
-                    SPEAKER_PORTRAITS[order.customer_id],
-                    customer_draft.expression_id,
-                    customer_draft.text,
-                ),
-                SceneLine("dialogue_2", "jill", None, "neutral", player_draft.text),
-                SceneLine(
-                    "dialogue_3",
-                    order.customer_id,
-                    SPEAKER_PORTRAITS[order.customer_id],
-                    closing_draft.expression_id,
-                    closing_draft.text,
-                ),
-                SceneLine(
-                    "dialogue_4",
-                    order.customer_id,
-                    SPEAKER_PORTRAITS[order.customer_id],
-                    "neutral",
-                    self._fallback_departure(
-                        order.customer_id,
-                        self._short_event_topic(event_topic or ""),
-                        personal_stake,
-                        service_event_id,
-                    ),
-                ),
-            ),
-        )
-        self._validate_dialogue_scene_flow(
-            generated, scene_type="service_reaction", customer_id=order.customer_id
-        )
-        if event_topic and not self._scene_mentions_event(generated, event_topic):
-            return self._fallback_reaction(
-                order,
-                result,
-                service_event_id,
-                scene_id=scene_id,
-                event_topic=event_topic,
-                personal_stake=personal_stake,
-                unresolved_question=unresolved_question,
-            )
-        return generated
-
-    @staticmethod
     def _candidate_result(
         order: DrinkOrder, category: ServiceCategory
     ) -> ServiceResult:
@@ -2576,11 +1093,11 @@ class WorldSceneService:
                 payload = event.get("payload")
                 if isinstance(payload, Mapping) and int(payload.get("stage_day", 0)) > story_day:
                     continue
-                customer = WorldSceneService._customer(WorldSceneService._participants(event))
+                customer = narrative.customer(narrative.participants(event))
                 by_customer.setdefault(customer, event)
             today = {}
             for event in character_events:
-                customer = WorldSceneService._customer(WorldSceneService._participants(event))
+                customer = narrative.customer(narrative.participants(event))
                 today.setdefault(customer, event)
             rotation = ("alma", "sei", "dorothy", "stella")
             start = (story_day - 1) % len(rotation)
@@ -2598,8 +1115,8 @@ class WorldSceneService:
         for event in ordered:
             if event["event_type"] not in _NARRATIVE_EVENT_TYPES:
                 continue
-            customer = WorldSceneService._customer(
-                WorldSceneService._participants(event)
+            customer = narrative.customer(
+                narrative.participants(event)
             )
             if customer in customers:
                 continue
@@ -2863,41 +1380,6 @@ class WorldSceneService:
         return copy
 
     @staticmethod
-    def _dialogue_memory_hint(
-        context: Any,
-        *,
-        max_items: int = 3,
-        max_chars: int = 360,
-    ) -> str:
-        """Format a small private-memory cue for one character's prompt.
-
-        Memories are already retrieved by ``SimulationEngine`` with the
-        character's visibility and time bounds.  This helper only formats
-        those records; it never broadens access or changes authoritative
-        state.  Keeping the hint bounded prevents old dialogue from crowding
-        out the current event and order.
-        """
-
-        memories = getattr(context, "memories", ())
-        if not memories:
-            return ""
-        parts: list[str] = []
-        for memory in memories[:max_items]:
-            summary = " ".join(str(getattr(memory, "summary", "")).split()).strip()
-            if not summary:
-                continue
-            source = str(getattr(memory, "source_type", "direct"))
-            qualifier = {
-                "direct": "我亲自经历过",
-                "heard": "我听人提过",
-                "rumor": "我听过传闻",
-                "inferred": "我自己推断过",
-                "legacy": "我记得以前发生过",
-            }.get(source, "我记得")
-            parts.append(f"{qualifier}：{summary}")
-        return "；".join(parts)[:max_chars]
-
-    @staticmethod
     def _dialogue_memory_summary(
         scene: ScenePackage, display_names: Mapping[str, str], observer_id: str,
         *, heard_only: bool = False,
@@ -2913,7 +1395,7 @@ class WorldSceneService:
             for line in scene.lines
             if line.speaker_id is not None
             and line.speaker_id != observer_id
-            and line.speaker_id in _AGENT_IDS
+            and line.speaker_id in narrative.AGENT_IDS
         ]
         if heard_only:
             heard_text = " / ".join(heard_lines) or "（没有听到其他角色发言）"
@@ -2953,7 +1435,7 @@ class WorldSceneService:
                     *speakers,
                     *event_participants,
                 )
-                if item in _AGENT_IDS
+                if item in narrative.AGENT_IDS
             )
         )
         participants = known_participants
@@ -2979,7 +1461,7 @@ class WorldSceneService:
             own_lines = sum(1 for line in scene.lines if line.speaker_id == participant_id)
             heard_lines = sum(
                 1 for line in scene.lines
-                if line.speaker_id in _AGENT_IDS and line.speaker_id != participant_id
+                if line.speaker_id in narrative.AGENT_IDS and line.speaker_id != participant_id
             )
             if own_lines:
                 store.append_memory(
@@ -3332,11 +1814,11 @@ class WorldSceneService:
                 agent.agent_id: agent.display_name for agent in store.list_agents()
             }
             if self.experience_mode == "local":
-                pre_opening = self._local_pre_opening_scene(day_index)
+                pre_opening = scene_dialogue.local_pre_opening_scene(day_index)
             else:
                 try:
                     provider = self.provider_factory()
-                    pre_opening = self._generated_pre_opening_scene(
+                    pre_opening = self._dialogue.pre_opening(
                         day_index,
                         source_event,
                         names,
@@ -3348,7 +1830,7 @@ class WorldSceneService:
                     if not self.allow_provider_fallback:
                         raise
                     self._report_error("pre-opening dialogue provider fallback", exc)
-                    pre_opening = self._generated_pre_opening_scene(
+                    pre_opening = self._dialogue.pre_opening(
                         day_index,
                         source_events[0],
                         names,
@@ -3517,7 +1999,7 @@ class WorldSceneService:
                     for agent in store.list_agents()
                 }
                 if self.experience_mode == "local":
-                    generated = self._generated_scene(
+                    generated = self._dialogue.arrival(
                         event,
                         names,
                         store.current_tick,
@@ -3527,7 +2009,7 @@ class WorldSceneService:
                 else:
                     try:
                         provider = self.provider_factory()
-                        generated = self._generated_scene(
+                        generated = self._dialogue.arrival(
                             event,
                             names,
                             store.current_tick,
@@ -3557,12 +2039,12 @@ class WorldSceneService:
                                 "scene_id": scene.scene_id,
                             },
                         )
-                        generated = self._fallback_scene(
+                        generated = scene_dialogue.fallback_scene(
                             event,
                             names,
                             store.current_tick,
                             scene_id=scene.scene_id, order=node.scene.order,
-                            perspective=self._perspective_for_event(event, names, store.current_tick),
+                            perspective=narrative.perspective_for_event(event, names, store.current_tick),
                         )
                 if generated.order is None or node.scene.order is None:
                     raise ValueError("generated arrival did not contain an order")
@@ -3704,10 +2186,10 @@ class WorldSceneService:
                 agent.agent_id: agent.display_name for agent in store.list_agents()
             }
             if legacy_record:
-                scene = self._fallback_scene(event, names, issue_tick)
+                scene = scene_dialogue.fallback_scene(event, names, issue_tick)
             else:
                 try:
-                    scene = self._generated_scene(
+                    scene = self._dialogue.arrival(
                         event, names, issue_tick, engine
                     )
                 except BYOKBudgetExceeded as exc:
@@ -3739,7 +2221,7 @@ class WorldSceneService:
                             "source_event_id": event["event_id"],
                         },
                     )
-                    scene = self._fallback_scene(event, names, issue_tick)
+                    scene = scene_dialogue.fallback_scene(event, names, issue_tick)
 
             with store.transaction():
                 latest = json.loads(store.get_meta(meta_key) or "{}")
@@ -3780,7 +2262,7 @@ class WorldSceneService:
     ) -> ScenePackage:
         if self.experience_mode == "local":
             return local_dialogue.reaction(order, result, event_id, scene_id)
-        return self._fallback_reaction(order, result, event_id, scene_id=scene_id, event_topic=topic)
+        return scene_dialogue.fallback_reaction(order, result, event_id, scene_id=scene_id, event_topic=topic)
 
     def _resolve_daily_story_order(
         self,
@@ -3903,10 +2385,10 @@ class WorldSceneService:
         provider_started = monotonic_seconds()
         provider_error: Exception | None = None
         event_topic = arrival.topic
-        event_reference = self._short_event_topic(event_topic)
+        event_reference = narrative.short_event_topic(event_topic)
         try:
             provider = self.provider_factory()
-            reaction_scene = self._generated_reaction(
+            reaction_scene = self._dialogue.reaction(
                 order, result, service_event_id, store.current_tick,
                 self._engine(store, provider), scene_id=fallback_scene.scene_id,
                 event_topic=event_topic,
@@ -4077,7 +2559,7 @@ class WorldSceneService:
             try:
                 provider = self.provider_factory()
                 engine = self._engine(store, provider)
-                reaction = self._generated_reaction(
+                reaction = self._dialogue.reaction(
                     order,
                     result,
                     service_event_id,
@@ -4098,7 +2580,7 @@ class WorldSceneService:
                         "result_category": result.category.value,
                     },
                 )
-                reaction = self._fallback_reaction(order, result, service_event_id)
+                reaction = scene_dialogue.fallback_reaction(order, result, service_event_id)
 
             with store.transaction():
                 latest = json.loads(store.get_meta(order_key) or "{}")

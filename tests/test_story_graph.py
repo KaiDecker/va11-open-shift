@@ -10,6 +10,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from open_shift import narrative, scene_dialogue
 from open_shift.dialogue import (
     DialogueLineDraft,
     DialogueTurnContext,
@@ -80,7 +81,7 @@ class DailyStoryGraphTests(unittest.TestCase):
                 Memory(2, 2, 1300, 0.7, "有人提到诊所延长了夜间接诊。", ("clinic",), "heard", 0.8, "participants"),
             ),
         )
-        hint = WorldSceneService._dialogue_memory_hint(context)
+        hint = scene_dialogue.dialogue_memory_hint(context)
         self.assertIn("我亲自经历过：她答应明早再确认路线。", hint)
         self.assertIn("我听人提过：有人提到诊所延长了夜间接诊。", hint)
         self.assertLessEqual(len(hint), 360)
@@ -135,7 +136,7 @@ class DailyStoryGraphTests(unittest.TestCase):
             for index, item in enumerate(CODE_OWNED_DAY_ONE_EVENTS, start=1)
         ]
         perspectives = [
-            WorldSceneService._perspective_for_event(event, names, 0)
+            narrative.perspective_for_event(event, names, 0)
             for event in events
         ]
         topics = [item.event_topic for item in perspectives]
@@ -148,14 +149,14 @@ class DailyStoryGraphTests(unittest.TestCase):
 
     def test_fallback_arrival_uses_customer_perspective(self) -> None:
         event = CODE_OWNED_DAY_ONE_EVENTS[0].to_dict() | {"event_id": 1}
-        scene = WorldSceneService._fallback_scene(
+        scene = scene_dialogue.fallback_scene(
             event, {"alma": "Alma", "stella": "Stella"}, 0
         )
         self.assertIn("路线", scene.lines[0].text)
         self.assertNotIn("外面都在谈", scene.lines[0].text)
 
     def test_event_premise_does_not_leak_unknown_internal_event_type(self) -> None:
-        premise = WorldSceneService._event_premise(
+        premise = narrative.event_premise(
             {
                 "event_id": 99,
                 "event_type": "story_arc_started",
@@ -252,7 +253,7 @@ class DailyStoryGraphTests(unittest.TestCase):
             )
 
     def test_local_fallback_keeps_a_concrete_callback_without_stock_closers(self) -> None:
-        scene = WorldSceneService._fallback_scene(
+        scene = scene_dialogue.fallback_scene(
             {
                 "event_id": 1,
                 "event_type": "worked",
@@ -282,15 +283,15 @@ class DailyStoryGraphTests(unittest.TestCase):
         self.assertNotIn("今晚还真让人碰上了", text)
 
     def test_fallback_departures_vary_by_durable_event_identity(self) -> None:
-        first = WorldSceneService._fallback_departure("alma", "安排", None, 21)
-        repeat = WorldSceneService._fallback_departure("alma", "安排", None, 21)
-        next_day = WorldSceneService._fallback_departure("alma", "安排", None, 22)
+        first = scene_dialogue.fallback_departure("alma", "安排", None, 21)
+        repeat = scene_dialogue.fallback_departure("alma", "安排", None, 21)
+        next_day = scene_dialogue.fallback_departure("alma", "安排", None, 22)
         self.assertEqual(first, repeat)
         self.assertNotEqual(first, next_day)
         self.assertTrue(first.startswith("我先走了"))
         self.assertTrue(next_day.startswith("我先走了"))
 
-        anchored = WorldSceneService._fallback_scene(
+        anchored = scene_dialogue.fallback_scene(
             {
                 "event_id": 2,
                 "event_type": "worked",
@@ -305,7 +306,7 @@ class DailyStoryGraphTests(unittest.TestCase):
         self.assertNotIn(anchored.order.requested_name if anchored.order else "", anchored.lines[1].text)
         self.assertEqual(anchored.lines[2].text, anchored.order.display_text if anchored.order else "")
         self.assertLessEqual(len(anchored.lines[1].text), 72)
-        reaction = WorldSceneService._fallback_reaction(
+        reaction = scene_dialogue.fallback_reaction(
             DrinkOrder("order_1", "alma", "moonblast", "Moonblast", ("strong",), AlcoholRequirement.REQUIRED, "Jill，一杯 Moonblast。"),
             WorldSceneService._candidate_result(
                 DrinkOrder("order_1", "alma", "moonblast", "Moonblast", ("strong",), AlcoholRequirement.REQUIRED, "Jill，一杯 Moonblast。"),
@@ -505,7 +506,7 @@ class DailyStoryGraphTests(unittest.TestCase):
         self.assertNotIn("先把吧台准备好，灯光我来处理", pre_opening_text)
         self.assertNotIn(
             "下一轮我会听清楚你的要求",
-            WorldSceneService._result_closing(
+            scene_dialogue.result_closing(
                 ServiceResult(
                     "order-1",
                     "dana",
@@ -1208,7 +1209,7 @@ class DailyStoryGraphTests(unittest.TestCase):
             ),
         )
         self.assertIs(
-            WorldSceneService._validate_dialogue_scene_flow(
+            scene_dialogue.validate_dialogue_scene_flow(
                 pre_opening, scene_type="pre_opening"
             ),
             pre_opening,
@@ -1230,7 +1231,7 @@ class DailyStoryGraphTests(unittest.TestCase):
             order=order,
         )
         self.assertIs(
-            WorldSceneService._validate_dialogue_scene_flow(
+            scene_dialogue.validate_dialogue_scene_flow(
                 arrival, scene_type="arrival_order", customer_id="alma"
             ),
             arrival,
@@ -1245,13 +1246,13 @@ class DailyStoryGraphTests(unittest.TestCase):
             ),
         )
         self.assertIs(
-            WorldSceneService._validate_dialogue_scene_flow(
+            scene_dialogue.validate_dialogue_scene_flow(
                 reaction, scene_type="service_reaction", customer_id="alma"
             ),
             reaction,
         )
         with self.assertRaisesRegex(ValueError, "closing beat"):
-            WorldSceneService._validate_dialogue_scene_flow(
+            scene_dialogue.validate_dialogue_scene_flow(
                 ScenePackage(
                     "flow_invalid",
                     (
@@ -1530,13 +1531,13 @@ class DailyStoryGraphTests(unittest.TestCase):
         )
         for index, category in enumerate(ServiceCategory, start=1):
             result = WorldSceneService._candidate_result(order, category)
-            scene = WorldSceneService._fallback_reaction(order, result, index)
+            scene = scene_dialogue.fallback_reaction(order, result, index)
             self.assertEqual(len(scene.lines), 3)
             self.assertEqual(scene.lines[0].speaker_id, "alma")
             self.assertTrue(scene.lines[0].text)
 
         long_topic = "市中心交通线路临时调整，施工封闭让两条常用线路绕开酒吧附近街区，预计几天内逐步恢复。"
-        arrival = WorldSceneService._fallback_scene(
+        arrival = scene_dialogue.fallback_scene(
             {"event_id": 7, "event_type": "public_world_event", "actor_id": "alma", "target_id": "stella"},
             {"alma": "Alma", "stella": "Stella"},
             0,
@@ -1555,7 +1556,7 @@ class DailyStoryGraphTests(unittest.TestCase):
         rendered: list[str] = []
         for customer, event_key, short_topic in cases:
             event = next(item for item in CODE_OWNED_DAY_ONE_EVENTS if item.event_key == event_key)
-            perspective = WorldSceneService._perspective_for_event(
+            perspective = narrative.perspective_for_event(
                 event.to_dict() | {"event_id": event_ids[event_key]}, names, 0
             )
             order = DrinkOrder(
@@ -1563,7 +1564,7 @@ class DailyStoryGraphTests(unittest.TestCase):
                 ("strong",), AlcoholRequirement.REQUIRED, "Jill，一杯 Moonblast。",
             )
             result = WorldSceneService._candidate_result(order, ServiceCategory.EXACT)
-            scene = WorldSceneService._fallback_reaction(
+            scene = scene_dialogue.fallback_reaction(
                 order, result, event_ids[event_key],
                 event_topic=perspective.event_topic,
                 personal_stake=perspective.personal_stake,
