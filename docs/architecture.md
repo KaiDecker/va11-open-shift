@@ -9,11 +9,19 @@ OPEN SHIFT 由三部分组成：
 - SQLite 世界库：保存角色状态、事件、剧情游标、每日流程和配对存档。
 
 DeepSeek 只提出受限的行动、世界事件或对白草稿。规则层验证并提交结果，模型不能直接修改
-现金、关系、时间、存档或剧情游标。API Key 只通过当前 Windows 用户的 DPAPI 保存。
+现金、关系、时间、存档或剧情游标。安装器使用当前 Windows 用户的 DPAPI 保存 API Key。便携包只在当前会话使用密钥。
 
 玩家可以在启动器选择两种体验：`local` 本地无 API 模式只生成确定性的口味点单和简短出杯反馈，
 不读取 API Key，也不发起 provider 请求；`agent` 模式保留 DeepSeek 事件、记忆和动态对白。两种模式
 共用调酒、收入、存档和跨日规则，但使用不同的每日故事图版本，切换模式不会复用另一模式的对白缓存。
+
+### 一次点单经过哪些模块
+
+1. `bridge.py` 校验请求。场景和出杯共用任务状态与轮询代码，保留各自的任务 ID 和返回格式。等待时返回 HTTP 202，生成失败时返回 HTTP 503 和脱敏错误。
+2. `world_bridge.py` 读取当天的剧情位置，处理开场、音乐、休息和结算。`event_schedule.py` 按日期与种子选择城市事件，`narrative.py` 从事件提取角色关心的事情。
+3. `scene_dialogue.py` 根据场景安排对白。生成式对白逐句校验，固定的点单文字由规则层插入，Jill 的输入不含顾客的私有状态对象。本地模式使用 `local_dialogue.py`。
+4. `order_service.py` 在同一个 SQLite 事务中记录出杯、可播放的反馈和重试凭据。营业日模式同时更新收入和剧情进度。旧版独立场景不改变营业收入。可选的动态对白在事务提交后生成，写回前检查原订单和出杯事件。
+5. 恢复时按营业日、故事图版本和结果节点查询已提交的订单。重试同一杯直接重放记录，更换配方或用同一个请求 ID 提交不同内容会返回冲突。
 
 ### 营业日与模式切换
 
@@ -73,8 +81,8 @@ EXE、DLL 以及 `answer`、`scripts`、`sounds` 下的文件。资源缺失或�
 ```powershell
 $env:PYTHONPATH = "src"
 python -m open_shift build-data-delta --original-data-win work/original.data.win --patched-data-win work/patched.data.win --output work/data-win.delta
-python packaging/build-portable.py --version 0.24.0-portable2 --delta work/data-win.delta --output work/out
-python packaging/build-portable.py --version 0.24.0-portable2 --delta work/data-win.delta --output work/out --runtime work/python-3.13.12-embed-amd64.zip
+python packaging/build-portable.py --version 0.24.0-portable3 --delta work/data-win.delta --output work/out
+python packaging/build-portable.py --version 0.24.0-portable3 --delta work/data-win.delta --output work/out --runtime work/python-3.13.12-embed-amd64.zip
 ```
 
 ### 角色记忆
