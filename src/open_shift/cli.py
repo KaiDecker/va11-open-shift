@@ -695,7 +695,7 @@ def _launch(args: argparse.Namespace) -> int:
             ),
         )
         return RuntimeSession(config).run()
-    except (LauncherError, OSError, ValueError) as exc:
+    except (LauncherError, PairedSaveError, OSError, ValueError) as exc:
         print(f"Launch failed: {exc}", file=sys.stderr)
         return 2
 

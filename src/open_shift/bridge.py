@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import json
 import math
+import os
 import re
 import threading
 from datetime import datetime, timezone
@@ -1406,4 +1407,15 @@ def serve_bridge(
     config: BridgeConfig, app: BridgeApplication | None = None
 ) -> None:
     with BridgeHTTPServer(config, app=app) as server:
+        if os.environ.get("OPEN_SHIFT_WATCH_LAUNCHER") == "1":
+            # The launcher owns the only writer. EOF also arrives on a hard
+            # crash, so an orphan bridge cannot keep serving the live world.
+            def watch_launcher() -> None:
+                try:
+                    while os.read(0, 1):
+                        pass
+                finally:
+                    server.shutdown()
+
+            threading.Thread(target=watch_launcher, daemon=True).start()
         server.serve_forever(poll_interval=0.1)

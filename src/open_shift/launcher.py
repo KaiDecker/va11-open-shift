@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import BinaryIO, Sequence
 
 from .paired_saves import WorldSessionCheckpoint
 from .diagnostics import emit_timing, monotonic_seconds
@@ -30,6 +30,55 @@ def _free_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _lock_runtime(path: Path) -> BinaryIO:
+    """The OS releases the lock on exit, even if the launcher crashes."""
+    handle = path.with_suffix(path.suffix + ".lock").open("a+b")
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise LauncherError("another launcher is using this game session") from exc
+    return handle
+
+
+def _check_abandoned_runtime(path: Path) -> None:
+    # Old launchers have no lock. Only replace a recognizable session whose
+    # local bridge no longer accepts connections. Never send the stored token.
+    if not path.exists():
+        return
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(path.read_text(encoding="utf-8"))
+        port = parser.getint("bridge", "port")
+        if (not 1 <= port <= 65535 or not parser.get("bridge", "session_id")
+                or len(parser.get("bridge", "token")) < 16):
+            raise ValueError
+    except (configparser.Error, ValueError) as exc:
+        raise LauncherError("unrecognized runtime file; refusing to overwrite it") from exc
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=4):
+            raise LauncherError("another game bridge is still running")
+    except ConnectionRefusedError:
+        return
+    except OSError as exc:
+        raise LauncherError("could not verify whether the previous bridge stopped") from exc
+
+
+def check_runtime_available(path: Path) -> None:
+    """Check the player session without publishing a token or changing saves."""
+    if path.exists():
+        with _lock_runtime(path):
+            _check_abandoned_runtime(path)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +123,7 @@ class RuntimeSession:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(32), repr=False)
     session_id: str = field(default_factory=lambda: secrets.token_hex(16))
     port: int = field(init=False)
+    _runtime_lock: BinaryIO | None = field(default=None, init=False, repr=False)
     _bridge_process: subprocess.Popen[bytes] | None = field(default=None, init=False, repr=False)
     _world_checkpoint: WorldSessionCheckpoint | None = field(
         default=None, init=False, repr=False
@@ -86,10 +136,19 @@ class RuntimeSession:
 
     def write_runtime_file(self) -> Path:
         self.config.runtime_file.parent.mkdir(parents=True, exist_ok=True)
-        if self.config.runtime_file.exists():
-            raise LauncherError(
-                "runtime file already exists; another session may be active"
-            )
+        if self._runtime_lock is not None:
+            raise LauncherError("runtime file already exists for this session")
+        lock = _lock_runtime(self.config.runtime_file)
+        try:
+            _check_abandoned_runtime(self.config.runtime_file)
+            self._publish_runtime_file()
+        except BaseException:
+            lock.close()
+            raise
+        self._runtime_lock = lock
+        return self.config.runtime_file
+
+    def _publish_runtime_file(self) -> None:
         parser = configparser.ConfigParser()
         parser["bridge"] = {
             "port": str(self.port),
@@ -115,7 +174,6 @@ class RuntimeSession:
             self.config.runtime_file.chmod(0o600)
         except OSError:
             pass
-        return self.config.runtime_file
 
     def _bridge_command(self) -> list[str]:
         if self.config.bridge_command:
@@ -150,6 +208,7 @@ class RuntimeSession:
             raise LauncherError("bridge was already started")
         env = os.environ.copy()
         env["OPEN_SHIFT_BRIDGE_TOKEN"] = self.token
+        env["OPEN_SHIFT_WATCH_LAUNCHER"] = "1"
         database_key = hashlib.sha256(
             str(self.config.db_path.resolve()).casefold().encode("utf-8")
         ).hexdigest()[:16]
@@ -167,7 +226,7 @@ class RuntimeSession:
             self._bridge_process = subprocess.Popen(
                 self._bridge_command(),
                 env=env,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 # Keep bridge startup diagnostics visible to the launcher user.
                 # Runtime errors are intentionally short and never contain the
@@ -290,29 +349,37 @@ class RuntimeSession:
         self._bridge_process = None
         if process is None:
             return
+        if process.stdin is not None:
+            process.stdin.close()
         if process.poll() is None:
-            process.terminate()
             try:
-                process.wait(timeout=5)
+                process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
 
     def cleanup(self) -> None:
+        lock, self._runtime_lock = self._runtime_lock, None
+        if lock is None:
+            return
         try:
-            self.config.runtime_file.unlink()
-        except FileNotFoundError:
-            pass
+            parser = configparser.ConfigParser(interpolation=None)
+            parser.read(self.config.runtime_file, encoding="utf-8")
+            if parser.get("bridge", "session_id", fallback=None) == self.session_id:
+                self.config.runtime_file.unlink(missing_ok=True)
+        except (configparser.Error, UnicodeError):
+            pass  # A different application has replaced the file.
+        finally:
+            lock.close()
 
     def rollback_unsaved_world(self) -> None:
         checkpoint = self._world_checkpoint
         self._world_checkpoint = None
         if checkpoint is None:
             return
-        try:
-            checkpoint.rollback()
-        finally:
-            checkpoint.cleanup()
+        # A failed rollback must remain recoverable on the next launch.
+        checkpoint.rollback()
+        checkpoint.cleanup()
 
     def run(self) -> int:
         self.write_runtime_file()
@@ -329,9 +396,11 @@ class RuntimeSession:
             game = self.start_game()
             return int(game.wait())
         finally:
-            self.stop_bridge()
-            self.rollback_unsaved_world()
-            self.cleanup()
+            try:
+                self.stop_bridge()
+                self.rollback_unsaved_world()
+            finally:
+                self.cleanup()
 
 
 def build_launch_config(
