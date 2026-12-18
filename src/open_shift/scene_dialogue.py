@@ -513,6 +513,15 @@ class SceneDialogue:
     experience_mode: str
     report_error: Callable[[str, Exception], None]
 
+    def feedback(
+        self, order: DrinkOrder, result: ServiceResult, event_id: int,
+        scene_id: str | None, topic: str | None,
+    ) -> ScenePackage:
+        """Always available, including when a provider fails or a save changes modes."""
+        if self.experience_mode == "local":
+            return local_dialogue.reaction(order, result, event_id, scene_id)
+        return fallback_reaction(order, result, event_id, scene_id=scene_id, event_topic=topic)
+
     def pre_opening(
         self,
         day_index: int,

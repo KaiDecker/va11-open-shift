@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import local_dialogue, narrative, scene_dialogue
+from . import narrative, scene_dialogue
 from .bridge import (
     BridgeError,
     OrderResolution,
@@ -30,16 +30,14 @@ from .diagnostics import emit_dialogue_transcript, emit_timing, monotonic_second
 from .drinks import (
     AlcoholRequirement,
     DrinkOrder,
-    DrinkSubmission,
     ServiceCategory,
     ServiceResult,
     daily_order_for_customer,
-    evaluate_service,
-    service_income,
 )
 from .engine import SimulationEngine
 from .models import DAY_MINUTES
 from .narrative import NarrativePerspective as NarrativePerspective
+from .order_service import commit_order, publish_reaction
 from .providers import ModelProvider, MockProvider
 from .scenario import create_demo_world
 from .store import WorldStore, story_day_for_scene
@@ -1539,25 +1537,6 @@ class WorldSceneService:
         store.set_meta(receipt_key, payload_json)
 
     @staticmethod
-    def _story_node(graph: DailyStoryGraph, node_id: str) -> StoryGraphNode:
-        node = next((item for item in graph.nodes if item.node_id == node_id), None)
-        if node is None:
-            raise ValueError("daily story cursor referenced a missing node")
-        return node
-
-    @staticmethod
-    def _story_source_event_id(
-        graph: DailyStoryGraph, node: StoryGraphNode
-    ) -> int:
-        arrivals = [
-            item for item in graph.nodes if item.kind is StoryNodeKind.ARRIVAL_ORDER
-        ]
-        for index, arrival in enumerate(arrivals):
-            if arrival.node_id == node.node_id:
-                return graph.source_event_ids[index]
-        raise ValueError("daily story arrival did not have a source event")
-
-    @staticmethod
     def _ambient_scene(day_index: int, kind: str) -> ScenePackage:
         if kind == "opening":
             texts = (
@@ -1945,7 +1924,7 @@ class WorldSceneService:
                 return self._persist_ambient_request(
                     store, request, self._settlement_scene(day_index, income)
                 )
-            node = self._story_node(graph, str(progress["current_node_id"]))
+            node = graph.node(str(progress["current_node_id"]))
             if node.kind not in {
                 StoryNodeKind.INTERLUDE,
                 StoryNodeKind.ARRIVAL_ORDER,
@@ -1954,7 +1933,7 @@ class WorldSceneService:
                 raise ValueError("daily story cursor did not reference a playable scene")
             if node.kind in {StoryNodeKind.ARRIVAL_ORDER, StoryNodeKind.RESULT_DIALOGUE}:
                 if node.kind is StoryNodeKind.ARRIVAL_ORDER:
-                    source_event_id = self._story_source_event_id(graph, node)
+                    source_event_id = graph.source_event_id(node)
                 else:
                     commit = next(
                         (
@@ -1986,7 +1965,7 @@ class WorldSceneService:
                     served = self._find_event(store, source_event_id)["payload"]
                     order = DrinkOrder.from_dict(served["order"])
                     result = ServiceResult.from_dict(served["result"])
-                    scene = self._service_feedback(order, result, source_event_id, scene.scene_id, node.topic)
+                    scene = self._dialogue.feedback(order, result, source_event_id, scene.scene_id, node.topic)
             elif node.kind is StoryNodeKind.ARRIVAL_ORDER:
                 # The skeleton contains the authoritative order and node IDs;
                 # only the selected arrival dialogue is sent to the provider.
@@ -2118,7 +2097,7 @@ class WorldSceneService:
             )
             if progress is None or progress["status"] == "completed":
                 return None
-            node = self._story_node(graph, str(progress["current_node_id"]))
+            node = graph.node(str(progress["current_node_id"]))
             return node.customer_id
 
     def open_scene(self, request: Mapping[str, Any]) -> ScenePackage:
@@ -2256,376 +2235,65 @@ class WorldSceneService:
                 )
             return scene
 
-    def _service_feedback(
-        self, order: DrinkOrder, result: ServiceResult, event_id: int,
-        scene_id: str, topic: str,
-    ) -> ScenePackage:
-        if self.experience_mode == "local":
-            return local_dialogue.reaction(order, result, event_id, scene_id)
-        return scene_dialogue.fallback_reaction(order, result, event_id, scene_id=scene_id, event_topic=topic)
-
-    def _resolve_daily_story_order(
-        self,
-        store: WorldStore,
-        request: Mapping[str, Any],
-        source_scene: ScenePackage,
-        submission: DrinkSubmission,
-        normalized_drink: Mapping[str, Any],
-        request_json: str,
-        resolution_input: str,
-        story_reference: Mapping[str, Any],
-    ) -> OrderResolution:
-        """Commit the deterministic drink result before optional dialogue AI."""
-
-        order = source_scene.order
-        if order is None:
-            raise KeyError("story scene did not contain an order")
-        day_index = int(story_reference["day_index"])
-        arrival_node_id = str(story_reference["node_id"])
-        graph_record = store.get_daily_story_graph(day_index, self._story_graph_version())
-        if graph_record is None or not isinstance(graph_record["graph"], Mapping):
-            raise ValueError("daily story graph was unavailable during order resolution")
-        graph = DailyStoryGraph.from_dict(graph_record["graph"])
-        arrival = self._story_node(graph, arrival_node_id)
-        if arrival.kind is not StoryNodeKind.ARRIVAL_ORDER:
-            raise ValueError("story order did not reference an arrival node")
-        progress = store.get_daily_story_progress(day_index, self._story_graph_version())
-        existing_commit = store.get_story_branch_commit(order.order_id)
-        if progress is None or (progress["current_node_id"] != arrival_node_id and existing_commit is None):
-            raise BridgeError(409, "story_branch_already_advanced", "the daily story had already advanced past this order")
-
-        request_key = f"bridge_order_request:{request['request_id']}"
-        order_key = f"bridge_order:{order.order_id}"
-        local_started = monotonic_seconds()
-        result: ServiceResult
-        service_event_id: int
-        income_delta: int
-        fallback_scene: ScenePackage
-        result_node_id: str
-        replay = False
-        with store.transaction():
-            prior_request = store.get_meta(request_key)
-            if prior_request is not None and prior_request != request_json:
-                raise BridgeError(409, "request_id_conflict", "request_id was already used with different content")
-            prior_order = store.get_meta(order_key)
-            if prior_order is not None:
-                replay = True
-                record = json.loads(prior_order)
-                if record.get("resolution_input") != resolution_input:
-                    raise BridgeError(409, "order_already_resolved", "the order was already resolved with a different drink")
-                result = ServiceResult.from_dict(record["result"])
-                service_event_id = int(record["service_event_id"])
-                income_delta = int(record["income_delta"])
-                fallback_scene = ScenePackage.from_dict(record["scene"])
-                result_node_id = dict(arrival.branch_targets)[result.category.value]
-                store.set_meta(request_key, request_json)
-            else:
-                result = evaluate_service(order, submission)
-                result_node_id = dict(arrival.branch_targets)[result.category.value]
-                result_node = self._story_node(graph, result_node_id)
-                if result_node.scene is None:
-                    raise ValueError("selected daily result branch had no scene")
-                income_delta = service_income(result, submission)
-                service_event_id = store.append_event(
-                    store.current_tick,
-                    "drink_served",
-                    order.customer_id,
-                    payload={
-                        "source_scene_id": source_scene.scene_id,
-                        "source_event_id": self._story_source_event_id(graph, arrival),
-                        "story_day": day_index,
-                        "story_node_id": result_node_id,
-                        "order": order.to_dict(),
-                        "drink": dict(normalized_drink),
-                        "result": result.to_dict(),
-                        "income_delta": income_delta,
-                    },
-                )
-                fallback_scene = self._service_feedback(
-                    order, result, service_event_id, result_node.scene.scene_id, arrival.topic
-                )
-                store.record_story_branch_commit(
-                    day_index=day_index,
-                    generation_version=self._story_graph_version(),
-                    order_id=order.order_id,
-                    arrival_node_id=arrival_node_id,
-                    result_node_id=result_node_id,
-                    category=result.category.value,
-                    service_event_id=service_event_id,
-                    income_delta=income_delta,
-                )
-                store.advance_daily_story_cursor(day_index, self._story_graph_version(), arrival_node_id, result_node_id)
-                total_income = int(store.get_meta("player_shift_income", "0") or 0)
-                store.set_meta("player_shift_income", total_income + income_delta)
-                record = {
-                    "resolution_input": resolution_input,
-                    "service_event_id": service_event_id,
-                    "result": result.to_dict(),
-                    "scene": fallback_scene.to_dict(),
-                    "income_delta": income_delta,
-                }
-                store.set_meta(order_key, json.dumps(record, ensure_ascii=False, separators=(",", ":"), sort_keys=True))
-                store.set_meta(request_key, request_json)
-                store.set_meta(f"bridge_scene:{fallback_scene.scene_id}", service_event_id)
-                store.set_meta(f"bridge_scene_payload:{fallback_scene.scene_id}", json.dumps(fallback_scene.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True))
-                store.set_meta(f"story_scene_node:{fallback_scene.scene_id}", json.dumps({"day_index": day_index, "node_id": result_node_id}, separators=(",", ":")))
-
-        emit_timing(
-            "order_local_committed",
-            order_id=order.order_id,
-            result_category=result.category.value,
-            service_event_id=service_event_id,
-            income_delta=income_delta,
-            replay=replay,
-            elapsed_ms=round((monotonic_seconds() - local_started) * 1000),
-        )
-        if replay or self.experience_mode == "local" or result.category is ServiceCategory.WRONG:
-            return OrderResolution(result, fallback_scene, income_delta)
-        reaction_scene = fallback_scene
-        provider_started = monotonic_seconds()
-        provider_error: Exception | None = None
-        event_topic = arrival.topic
-        event_reference = narrative.short_event_topic(event_topic)
-        try:
-            provider = self.provider_factory()
-            reaction_scene = self._dialogue.reaction(
-                order, result, service_event_id, store.current_tick,
-                self._engine(store, provider), scene_id=fallback_scene.scene_id,
-                event_topic=event_topic,
-                personal_stake=f"{event_reference}仍影响{order.customer_id}今晚的选择",
-                unresolved_question=f"{event_reference}接下来会怎样",
-            )
-        except Exception as exc:
-            provider_error = exc
-            reaction_scene = fallback_scene
-            self._report_error("selected result provider fallback", exc)
-
-        if provider_error is not None:
-            with store.transaction():
-                store.append_event(
-                    store.current_tick,
-                    "dialogue_provider_fallback",
-                    order.customer_id,
-                    payload={
-                        "error_type": type(provider_error).__name__,
-                        "source_event_id": service_event_id,
-                        "order_id": order.order_id,
-                        "result_category": result.category.value,
-                    },
-                )
-            emit_timing("order_reaction_fallback", order_id=order.order_id, service_event_id=service_event_id, result_category=result.category.value, error_type=type(provider_error).__name__, elapsed_ms=round((monotonic_seconds() - provider_started) * 1000))
-        else:
-            with store.transaction():
-                latest = json.loads(store.get_meta(order_key) or "{}")
-                if latest.get("resolution_input") != resolution_input:
-                    raise BridgeError(409, "order_already_resolved", "the order resolution changed while generating dialogue")
-                latest["scene"] = reaction_scene.to_dict()
-                store.set_meta(order_key, json.dumps(latest, ensure_ascii=False, separators=(",", ":"), sort_keys=True))
-                store.set_meta(f"bridge_scene:{reaction_scene.scene_id}", service_event_id)
-                store.set_meta(f"bridge_scene_payload:{reaction_scene.scene_id}", json.dumps(reaction_scene.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True))
-                store.set_meta(f"story_scene_node:{reaction_scene.scene_id}", json.dumps({"day_index": day_index, "node_id": result_node_id}, separators=(",", ":")))
-            emit_timing("order_reaction_ready", order_id=order.order_id, service_event_id=service_event_id, result_category=result.category.value, elapsed_ms=round((monotonic_seconds() - provider_started) * 1000))
-        return OrderResolution(result, reaction_scene, income_delta)
-
     def resolve_order(self, request: Mapping[str, Any]) -> OrderResolution:
-        scene_id = str(request["scene_id"])
-        order_id = str(request["order_id"])
-        raw_drink = request["drink"]
-        if not isinstance(raw_drink, Mapping):
-            raise ValueError("drink must be an object")
-        submission = DrinkSubmission.from_dict(raw_drink)
-        normalized_drink = submission.to_dict()
-        request_json = json.dumps(
-            dict(request), separators=(",", ":"), sort_keys=True
-        )
-        resolution_input = json.dumps(
-            {
-                "scene_id": scene_id,
-                "order_id": order_id,
-                "drink": normalized_drink,
-            },
-            separators=(",", ":"),
-            sort_keys=True,
-        )
+        """Settle once, then optionally improve the dialogue outside the transaction."""
         with self._lock, WorldStore(self.db_path) as store:
-            source_event = store.get_meta(f"bridge_scene:{scene_id}")
-            try:
-                source_event_id = int(source_event or "")
-            except ValueError:
-                raise KeyError("scene_id was not issued by the bridge") from None
-            scene_payload = store.get_meta(f"bridge_scene_payload:{scene_id}")
-            if scene_payload is None:
-                raise KeyError("scene payload was not issued by the bridge")
-            source_scene = ScenePackage.from_dict(json.loads(scene_payload))
-            order = source_scene.order
-            if order is None or order.order_id != order_id:
-                raise KeyError("order_id did not belong to the scene")
-            if store.get_meta(f"bridge_ack:{scene_id}") is None:
-                raise BridgeError(
-                    409,
-                    "scene_not_acknowledged",
-                    "the order scene must be acknowledged before serving a drink",
-                )
-            story_reference_json = store.get_meta(f"story_scene_node:{scene_id}")
-            if story_reference_json is not None:
-                story_reference = json.loads(story_reference_json)
-                if not isinstance(story_reference, Mapping):
-                    raise ValueError("story scene reference was invalid")
-                return self._resolve_daily_story_order(
-                    store,
-                    request,
-                    source_scene,
-                    submission,
-                    normalized_drink,
-                    request_json,
-                    resolution_input,
-                    story_reference,
-                )
-
-            request_key = f"bridge_order_request:{request['request_id']}"
-            order_key = f"bridge_order:{order_id}"
-            replay = False
-            replay_scene: ScenePackage | None = None
-            local_started = monotonic_seconds()
+            started = monotonic_seconds()
             with store.transaction():
-                prior_request = store.get_meta(request_key)
-                if prior_request is not None and prior_request != request_json:
-                    raise BridgeError(
-                        409,
-                        "request_id_conflict",
-                        "request_id was already used with different content",
-                    )
-                prior_order = store.get_meta(order_key)
-                if prior_order is not None:
-                    record = json.loads(prior_order)
-                    if record.get("resolution_input") != resolution_input:
-                        raise BridgeError(
-                            409,
-                            "order_already_resolved",
-                            "the order was already resolved with a different drink",
-                        )
-                    result = ServiceResult.from_dict(record["result"])
-                    service_event_id = int(record["service_event_id"])
-                    persisted_scene = record.get("scene")
-                    store.set_meta(request_key, request_json)
-                    if isinstance(persisted_scene, dict):
-                        replay = True
-                        replay_scene = ScenePackage.from_dict(persisted_scene)
-                else:
-                    result = evaluate_service(order, submission)
-                    service_event_id = store.append_event(
-                        store.current_tick,
-                        "drink_served",
-                        order.customer_id,
-                        payload={
-                            "source_scene_id": scene_id,
-                            "source_event_id": source_event_id,
-                            "order": order.to_dict(),
-                            "drink": normalized_drink,
-                            "result": result.to_dict(),
-                        },
-                    )
-                    record = {
-                        "resolution_input": resolution_input,
-                        "service_event_id": service_event_id,
-                        "result": result.to_dict(),
-                        "scene": None,
-                    }
-                    store.set_meta(
-                        order_key,
-                        json.dumps(
-                            record,
-                            ensure_ascii=False,
-                            separators=(",", ":"),
-                            sort_keys=True,
-                        ),
-                    )
-                    store.set_meta(request_key, request_json)
-
+                served = commit_order(store, request, self._story_graph_version(), self._dialogue)
+            resolution = served.resolution
+            result = resolution.result
+            details = {
+                "order_id": served.order.order_id,
+                "service_event_id": served.event_id,
+                "result_category": result.category.value,
+            }
             emit_timing(
-                "order_local_committed",
-                order_id=order.order_id,
-                result_category=result.category.value,
-                service_event_id=service_event_id,
-                income_delta=0,
-                replay=replay,
-                elapsed_ms=round((monotonic_seconds() - local_started) * 1000),
+                "order_local_committed", **details, income_delta=resolution.income_delta,
+                replay=served.replay, elapsed_ms=round((monotonic_seconds() - started) * 1000),
             )
-            if replay_scene is not None:
-                return OrderResolution(result, replay_scene)
+            if served.replay or self.experience_mode == "local":
+                return resolution
+            daily = served.topic is not None
+            if daily and result.category is ServiceCategory.WRONG:
+                return resolution
 
-            provider_started = monotonic_seconds()
-            provider_error: Exception | None = None
+            started = monotonic_seconds()
             try:
-                provider = self.provider_factory()
-                engine = self._engine(store, provider)
-                reaction = self._dialogue.reaction(
-                    order,
-                    result,
-                    service_event_id,
-                    store.current_tick,
-                    engine,
+                topic = narrative.short_event_topic(served.topic) if daily else None
+                scene = self._dialogue.reaction(
+                    served.order, result, served.event_id, store.current_tick,
+                    self._engine(store, self.provider_factory()),
+                    scene_id=resolution.scene.scene_id, event_topic=served.topic,
+                    personal_stake=f"{topic}仍影响{served.order.customer_id}今晚的选择" if daily else None,
+                    unresolved_question=f"{topic}接下来会怎样" if daily else None,
                 )
             except Exception as exc:
-                provider_error = exc
-                self._report_error("drink reaction generation", exc)
+                self._report_error("selected result provider fallback" if daily else "drink reaction generation", exc)
                 store.append_event(
                     store.current_tick,
-                    "dialogue_provider_error",
-                    order.customer_id,
+                    "dialogue_provider_fallback" if daily else "dialogue_provider_error",
+                    served.order.customer_id,
                     payload={
                         "error_type": type(exc).__name__,
-                        "source_event_id": service_event_id,
-                        "order_id": order.order_id,
+                        "source_event_id": served.event_id,
+                        "order_id": served.order.order_id,
                         "result_category": result.category.value,
                     },
                 )
-                reaction = scene_dialogue.fallback_reaction(order, result, service_event_id)
+                emit_timing(
+                    "order_reaction_fallback", **details, error_type=type(exc).__name__,
+                    elapsed_ms=round((monotonic_seconds() - started) * 1000),
+                )
+                return resolution
 
             with store.transaction():
-                latest = json.loads(store.get_meta(order_key) or "{}")
-                if latest.get("resolution_input") != resolution_input:
-                    raise BridgeError(
-                        409,
-                        "order_already_resolved",
-                        "the order resolution changed while generating dialogue",
-                    )
-                persisted_scene = latest.get("scene")
-                if isinstance(persisted_scene, dict):
-                    return OrderResolution(
-                        result, ScenePackage.from_dict(persisted_scene)
-                    )
-                latest["scene"] = reaction.to_dict()
-                store.set_meta(
-                    order_key,
-                    json.dumps(
-                        latest,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
-                store.set_meta(
-                    f"bridge_scene:{reaction.scene_id}", service_event_id
-                )
-                store.set_meta(
-                    f"bridge_scene_payload:{reaction.scene_id}",
-                    json.dumps(
-                        reaction.to_dict(),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
+                updated = publish_reaction(store, served, scene)
             emit_timing(
-                "order_reaction_fallback" if provider_error is not None else "order_reaction_ready",
-                order_id=order.order_id,
-                result_category=result.category.value,
-                service_event_id=service_event_id,
-                error_type=type(provider_error).__name__ if provider_error is not None else None,
-                elapsed_ms=round((monotonic_seconds() - provider_started) * 1000),
+                "order_reaction_ready", **details,
+                elapsed_ms=round((monotonic_seconds() - started) * 1000),
             )
-            return OrderResolution(result, reaction)
+            return updated
 
     def ack_scene(self, request: Mapping[str, Any]) -> None:
         scene_id = str(request["scene_id"])
@@ -2690,9 +2358,9 @@ class WorldSceneService:
                     ):
                         raise ValueError("daily story graph was missing during ack")
                     graph = DailyStoryGraph.from_dict(graph_record["graph"])
-                    node = self._story_node(graph, node_id)
+                    node = graph.node(node_id)
                     if node.kind is StoryNodeKind.RESULT_DIALOGUE:
-                        merge = self._story_node(graph, str(node.next_node_id))
+                        merge = graph.node(str(node.next_node_id))
                         store.advance_daily_story_cursor(
                             day_index,
                             self._story_graph_version(),

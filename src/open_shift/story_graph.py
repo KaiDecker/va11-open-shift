@@ -289,6 +289,19 @@ class DailyStoryGraph:
         if visited != set(by_id):
             raise ValueError("daily story graph contained unreachable nodes")
 
+    def node(self, node_id: str) -> StoryGraphNode:
+        for node in self.nodes:
+            if node.node_id == node_id:
+                return node
+        raise ValueError("daily story cursor referenced a missing node")
+
+    def source_event_id(self, arrival: StoryGraphNode) -> int:
+        arrivals = (node for node in self.nodes if node.kind is StoryNodeKind.ARRIVAL_ORDER)
+        for node, event_id in zip(arrivals, self.source_event_ids, strict=True):
+            if node.node_id == arrival.node_id:
+                return event_id
+        raise ValueError("daily story arrival did not have a source event")
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "graph_id": self.graph_id,

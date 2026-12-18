@@ -9,6 +9,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from open_shift import narrative, scene_dialogue
 from open_shift.dialogue import (
@@ -847,6 +848,73 @@ class DailyStoryGraphTests(unittest.TestCase):
             with WorldStore(path) as store:
                 progress = store.get_daily_story_progress(1, graph.generation_version)
                 self.assertEqual(progress["current_node_id"], next_node)
+
+    def test_concurrent_order_retries_charge_once_and_reject_changed_input(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            def session():
+                return WorldSceneService(path, daily_story_mode=True, experience_mode="local")
+
+            service = session()
+            service.prepare_story_day({})
+            self._ack_opening_gates(service, "intro")
+            self._ack_opening_gates(service, "music")
+            scene = service.open_scene({"request_id": "arrival"})
+            service.ack_scene(self._ack(scene.scene_id, "ack", "order_started"))
+            request = {
+                "scene_id": scene.scene_id, "order_id": scene.order.order_id,
+                "drink": self._exact_drink(scene.order.requested_drink_id),
+            }
+            barrier = threading.Barrier(4)
+
+            def serve(index):
+                worker = session()
+                barrier.wait(timeout=5)
+                return worker.resolve_order(dict(request, request_id=f"retry-{index}"))
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                results = list(pool.map(serve, range(4)))
+            self.assertTrue(all(result == results[0] for result in results))
+            self.assertGreater(results[0].income_delta, 0)
+            conflict = dict(request, drink=dict(request["drink"], karmotrine=0))
+            for key, code in (("retry-0", "request_id_conflict"), ("new", "order_already_resolved")):
+                with self.assertRaises(BridgeError) as error:
+                    service.resolve_order(dict(conflict, request_id=key))
+                self.assertEqual(error.exception.code, code)
+            with WorldStore(path) as store:
+                self.assertEqual(len(store.list_story_branch_commits()), 1)
+                self.assertEqual(int(store.get_meta("player_shift_income")), results[0].income_delta)
+                self.assertEqual(sum(e["event_type"] == "drink_served" for e in store.list_events()), 1)
+                self.assertIsNone(store.get_meta("bridge_order_request:new"))
+
+    def test_standalone_interrupt_and_legacy_receipts_never_repeat_service(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            service = WorldSceneService(path, advance_minutes=60)
+            scene = service.open_scene({"request_id": "arrival"})
+            service.ack_scene(self._ack(scene.scene_id, "ack", "order_started"))
+            request = {
+                "request_id": "serve", "scene_id": scene.scene_id,
+                "order_id": scene.order.order_id,
+                "drink": self._exact_drink(scene.order.requested_drink_id),
+            }
+            with patch.object(scene_dialogue.SceneDialogue, "reaction", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    service.resolve_order(request)
+            replay = WorldSceneService(path).resolve_order(request)
+            self.assertEqual(replay.income_delta, 0)
+            key = f"bridge_order:{scene.order.order_id}"
+            with WorldStore(path) as store:
+                record = json.loads(store.get_meta(key))
+                self.assertEqual(record["scene"], replay.scene.to_dict())
+                record["scene"] = None  # An interrupted save from before the atomic receipt.
+                store.set_meta(key, json.dumps(record))
+            recovered = service.resolve_order(request)
+            self.assertEqual(recovered, replay)
+            with WorldStore(path) as store:
+                self.assertEqual(sum(e["event_type"] == "drink_served" for e in store.list_events()), 1)
+                self.assertEqual(store.list_story_branch_commits(), [])
+                self.assertIsNotNone(json.loads(store.get_meta(key))["scene"])
 
     def test_local_legacy_scene_ignores_remote_factory(self) -> None:
         def forbidden_factory():
