@@ -8,12 +8,32 @@ OPEN SHIFT 由三部分组成：
 - 本地 Python bridge：负责认证回环 HTTP、场景队列、调酒结算、存档配对和诊断；
 - SQLite 世界库：保存角色状态、事件、剧情游标、每日流程和配对存档。
 
-DeepSeek 只提出受限的行动、世界事件或对白草稿。规则层验证并提交结果，模型不能直接修改
+在线模型只提出受限的行动、世界事件或对白草稿。规则层验证并提交结果，模型不能直接修改
 现金、关系、时间、存档或剧情游标。安装器使用当前 Windows 用户的 DPAPI 保存 API Key。便携包只在当前会话使用密钥。
 
 玩家可以在启动器选择两种体验：`local` 本地无 API 模式只生成确定性的口味点单和简短出杯反馈，
-不读取 API Key，也不发起 provider 请求；`agent` 模式保留 DeepSeek 事件、记忆和动态对白。两种模式
+不读取 API Key，也不发起 provider 请求；`agent` 模式支持动态事件、记忆和对白。两种模式
 共用调酒、收入、存档和跨日规则，但使用不同的每日故事图版本，切换模式不会复用另一模式的对白缓存。
+
+### 模型服务
+
+- `provider_profiles.py` 负责便携包的服务选择，在当前用户目录保存地址、模型、协议和输出格式。它只在确认目标为 DeepSeek 官方 HTTPS 地址时复用旧的环境变量。其他地址单独提示输入密钥。游戏进程不会继承 bridge 的密钥变量。
+- `runtime_config.py` 负责校验 TOML。`cli.py` 复用同一套参数转发逻辑，支持 `launch --config`、`serve-bridge` 和单次探测。命令行模式可用 `api_key_env` 指定自己的密钥环境变量。便携菜单限定使用会话变量。
+- `provider_api.py` 处理地址、鉴权、请求格式和响应提取。支持 [Chat Completions](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)、[Responses](https://developers.openai.com/api/reference/resources/responses/methods/create) 和 [Claude Messages](https://platform.claude.com/docs/en/api/messages/create)。[DeepSeek](https://api-docs.deepseek.com/) 和 [Gemini](https://ai.google.dev/gemini-api/docs/openai) 预设共用 Chat Completions。远端使用 HTTPS，本机回环可用 HTTP。拒绝重定向和含凭据、查询参数、片段的地址。
+- `byok.py` 负责游戏输入、调用预算、对白重试和结果校验。四类任务复用请求构造逻辑。中转站可用 `prompt_only` 省略格式参数，返回值仍要通过规则校验。Messages 默认通过提示要求 JSON，自定义 `json_schema` 时使用 [结构化输出](https://platform.claude.com/docs/en/build-with-claude/structured-outputs)。
+
+TOML 可省略 `protocol`，完整接口路径会自动识别。基础地址默认使用 `chat_completions`，也可以设置 `responses` 或 `anthropic_messages`。以下是一个命令行配置示例。替换示例地址和模型后再使用，密钥通过环境变量传递。
+
+```toml
+[provider]
+base_url = "https://gateway.example/v1/responses"
+model = "your-model-id"
+api_key_env = "RELAY_API_KEY"
+response_format = "json_object"
+
+[world]
+experience_mode = "agent"
+```
 
 ### 一次点单经过哪些模块
 

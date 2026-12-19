@@ -9,7 +9,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from .byok import APIProtocol, BYOKConfig, BYOKError, ResponseFormat, ThinkingMode
+from .provider_api import APIProtocol, BYOKConfig, BYOKError, ResponseFormat, ThinkingMode, resolve_protocol
 
 
 class RuntimeConfigError(ValueError):
@@ -121,8 +121,8 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
     config_path = Path(path).expanduser().resolve()
     try:
         value = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise RuntimeConfigError(f"runtime config could not be read: {exc}") from exc
+    except (OSError, ValueError):
+        raise RuntimeConfigError("runtime config could not be read") from None
     if set(value) - _TOP_LEVEL:
         raise RuntimeConfigError("runtime config contained unknown top-level fields")
     _reject_secret_keys(value)
@@ -138,7 +138,7 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
         return RuntimeConfig(
             provider_base_url=provider.get("base_url"),
             provider_model=provider.get("model"),
-            provider_protocol=APIProtocol(provider.get("protocol", APIProtocol.CHAT_COMPLETIONS.value)),
+            provider_protocol=resolve_protocol(provider.get("base_url", ""), provider.get("protocol")),
             provider_response_format=ResponseFormat(provider.get("response_format", ResponseFormat.JSON_OBJECT.value)),
             provider_api_key_env=provider.get("api_key_env", "OPEN_SHIFT_API_KEY"),
             provider_timeout_seconds=float(provider.get("timeout_seconds", 30.0)),
@@ -147,5 +147,7 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
             prefetch_days=int(world.get("prefetch_days", 0)),
             experience_mode=ExperienceMode(world.get("experience_mode", ExperienceMode.AGENT.value)),
         )
-    except (TypeError, ValueError) as exc:
-        raise RuntimeConfigError(f"runtime config values were invalid: {exc}") from exc
+    except RuntimeConfigError:
+        raise
+    except (TypeError, ValueError, BYOKError, OverflowError):
+        raise RuntimeConfigError("runtime config values were invalid") from None

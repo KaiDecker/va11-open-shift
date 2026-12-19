@@ -6,7 +6,11 @@
 
 默认本地模式不需要密钥。离线包自带官方 Python，无需安装。轻量包需要 Python 3.11 或更新版本。
 如果自动查找失败，把你自己的游戏文件夹或 data.win 拖到 Start.cmd 上。选择结果会保存在当前用户目录中。
-要使用 DeepSeek，请运行 extras 下的 Agent.cmd。密钥只用于本次会话，可以从 OPEN_SHIFT_API_KEY 读取。
+在线对白请运行 extras 下的 Agent.cmd。回车选默认 DeepSeek，也可选 OpenAI、Claude、Gemini 或自定义中转站。
+自定义时填完整接口地址和模型 ID。填基础地址时请保留版本路径并选择协议。如果服务拒绝 response_format，请选兼容模式。
+填写配置名称即可保存，下次按编号选择。名称留空只用一次。配置在 %LOCALAPPDATA%\OpenShift\providers。
+确认目标地址可信后再输入密钥，服务会收到游戏上下文。密钥不会保存，只有 DeepSeek 官方地址会复用 OPEN_SHIFT_API_KEY。
+在解压目录打开终端，运行 .\extras\Agent.cmd --test-provider 可发送一次可能计费的测试请求，不读取存档。
 需要排查时运行 extras 下的 Check.cmd。它会检查启动冲突、准备独立副本并测试本地服务，不会打开游戏。
 意外退出后，请先关闭残留的游戏窗口，再双击 Start.cmd。若提示另一个会话仍在运行，请勿手动删除运行文件。
 

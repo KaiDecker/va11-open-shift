@@ -264,6 +264,10 @@ class RuntimeSession:
     def start_game(self) -> subprocess.Popen[bytes]:
         env = os.environ.copy()
         env.pop("OPEN_SHIFT_API_KEY", None)
+        extra = self.config.bridge_extra_args
+        for flag, value in zip(extra, extra[1:]):
+            if flag == "--provider-api-key-env":
+                env.pop(value, None)
         env.pop("OPEN_SHIFT_BRIDGE_TOKEN", None)
         if self.config.steam_app_id is not None:
             app_id = str(self.config.steam_app_id)

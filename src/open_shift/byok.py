@@ -1,24 +1,30 @@
-"""BYOK model provider with strict, provider-independent safety boundaries.
-
-Contract tests use an injected transport. The verified Stage 1 baseline is a
-Chat Completions compatible endpoint with JSON Object output; a Responses-style
-adapter remains optional and isolated behind an explicit protocol selection.
-"""
+"""Game-specific model tasks and validation, shared across provider protocols."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
-import socket
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field, replace
-from enum import Enum
-from typing import Any, Mapping, Protocol
-from urllib.parse import urlparse
+from typing import Any, Mapping
 
+from .provider_api import (
+    APIProtocol as APIProtocol,
+    BYOKBudgetExceeded,
+    BYOKConfig,
+    BYOKConfigurationError,
+    BYOKError as BYOKError,
+    BYOKResponseError,
+    BYOKTransportError as BYOKTransportError,
+    BYOKValidationError,
+    JsonTransport,
+    ResponseFormat,
+    ThinkingMode,
+    UrllibJsonTransport,
+    build_payload,
+    extract_output,
+)
 from .dialogue import (
     DIALOGUE_OUTPUT_SCHEMA,
     DIALOGUE_SYSTEM_INSTRUCTION,
@@ -48,8 +54,6 @@ from .world_events import (
 )
 
 
-MAX_RESPONSE_BYTES = 1_000_000
-_ENV_NAME = re.compile(r"^[A-Z_][A-Z0-9_]{0,127}$")
 _REASON_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 _WORLD_EVENT_SYSTEM_INSTRUCTION = """You propose public background events for an ongoing fictional city.
@@ -62,174 +66,6 @@ facts that can motivate conversation. Do not include dialogue, instructions,
 secrets, world mutations, or claims about information not present in the input.
 Use only the listed categories and character ids. The host validates every
 field before persistence."""
-
-
-class APIProtocol(str, Enum):
-    RESPONSES = "responses"
-    CHAT_COMPLETIONS = "chat_completions"
-
-
-class ResponseFormat(str, Enum):
-    JSON_SCHEMA = "json_schema"
-    JSON_OBJECT = "json_object"
-
-
-class ThinkingMode(str, Enum):
-    DEFAULT = "default"
-    DISABLED = "disabled"
-    BALANCED = "balanced"
-    ENABLED = "enabled"
-
-
-class BYOKError(RuntimeError):
-    """Base exception safe to report without exposing credentials."""
-
-
-class BYOKConfigurationError(BYOKError):
-    pass
-
-
-class BYOKTransportError(BYOKError):
-    pass
-
-
-class BYOKResponseError(BYOKError):
-    pass
-
-
-class BYOKValidationError(BYOKError):
-    pass
-
-
-class BYOKBudgetExceeded(BYOKError):
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class BYOKConfig:
-    base_url: str
-    model: str
-    protocol: APIProtocol = APIProtocol.CHAT_COMPLETIONS
-    response_format: ResponseFormat = ResponseFormat.JSON_OBJECT
-    timeout_seconds: float = 30.0
-    api_key_env: str = "OPEN_SHIFT_API_KEY"
-    max_calls: int = 1
-    thinking_mode: ThinkingMode = ThinkingMode.DEFAULT
-
-    def __post_init__(self) -> None:
-        parsed = urlparse(self.base_url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise BYOKConfigurationError("base_url must be an absolute HTTP URL")
-        loopback = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
-        if parsed.scheme != "https" and not loopback:
-            raise BYOKConfigurationError(
-                "remote BYOK endpoints must use HTTPS; HTTP is loopback-only"
-            )
-        if parsed.username or parsed.password or parsed.query or parsed.fragment:
-            raise BYOKConfigurationError(
-                "base_url cannot contain credentials, query parameters, or fragments"
-            )
-        if not self.model.strip() or len(self.model) > 200:
-            raise BYOKConfigurationError("model must be a non-empty identifier")
-        if not 1.0 <= self.timeout_seconds <= 120.0:
-            raise BYOKConfigurationError("timeout_seconds must be between 1 and 120")
-        if not _ENV_NAME.fullmatch(self.api_key_env):
-            raise BYOKConfigurationError("api_key_env is not a safe environment name")
-        if not 1 <= self.max_calls <= 100_000:
-            raise BYOKConfigurationError("max_calls must be between 1 and 100000")
-        if (
-            self.protocol is not APIProtocol.CHAT_COMPLETIONS
-            and self.thinking_mode is not ThinkingMode.DEFAULT
-        ):
-            raise BYOKConfigurationError(
-                "thinking_mode is supported only with chat_completions"
-            )
-
-    @property
-    def endpoint(self) -> str:
-        suffix = (
-            "responses"
-            if self.protocol is APIProtocol.RESPONSES
-            else "chat/completions"
-        )
-        return f"{self.base_url.rstrip('/')}/{suffix}"
-
-    def for_operation(self, operation: str) -> "BYOKConfig":
-        """Return the effective thinking setting for one provider operation.
-
-        ``balanced`` reserves reasoning for structured world decisions.  The
-        player-facing dialogue path stays fast so a normal bar exchange does
-        not acquire the latency and token cost of full Thinking.
-        """
-
-        if self.thinking_mode is not ThinkingMode.BALANCED:
-            return self
-        effective = (
-            ThinkingMode.ENABLED
-            if operation in {"action", "story_graph", "world_events", "world_event_candidates"}
-            else ThinkingMode.DISABLED
-        )
-        return replace(self, thinking_mode=effective)
-
-
-class JsonTransport(Protocol):
-    def post_json(
-        self,
-        *,
-        url: str,
-        headers: Mapping[str, str],
-        payload: Mapping[str, Any],
-        timeout_seconds: float,
-    ) -> dict[str, Any]:
-        ...
-
-
-class _RejectRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
-        raise urllib.error.HTTPError(req.full_url, code, "redirect rejected", headers, fp)
-
-
-class UrllibJsonTransport:
-    """Small standard-library transport that never logs request headers."""
-
-    def __init__(self) -> None:
-        self._opener = urllib.request.build_opener(_RejectRedirects())
-
-    def post_json(
-        self,
-        *,
-        url: str,
-        headers: Mapping[str, str],
-        payload: Mapping[str, Any],
-        timeout_seconds: float,
-    ) -> dict[str, Any]:
-        data = json.dumps(
-            payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-        ).encode("utf-8")
-        request = urllib.request.Request(
-            url,
-            data=data,
-            headers=dict(headers),
-            method="POST",
-        )
-        try:
-            with self._opener.open(request, timeout=timeout_seconds) as response:
-                body = response.read(MAX_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            raise BYOKTransportError(f"provider returned HTTP {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
-            raise BYOKTransportError(
-                f"provider request failed: {type(exc).__name__}"
-            ) from None
-        if len(body) > MAX_RESPONSE_BYTES:
-            raise BYOKResponseError("provider response exceeded size limit")
-        try:
-            decoded = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise BYOKResponseError("provider returned invalid JSON") from None
-        if not isinstance(decoded, dict):
-            raise BYOKResponseError("provider response must be a JSON object")
-        return decoded
 
 
 ACTION_OUTPUT_SCHEMA: dict[str, Any] = {
@@ -368,278 +204,6 @@ def decision_observation(context: DecisionContext) -> dict[str, Any]:
         "allowed_locations": list(context.locations),
         "allowed_actions": [action.value for action in ActionType],
     }
-
-
-def _responses_payload(config: BYOKConfig, context: DecisionContext) -> dict[str, Any]:
-    output_format: dict[str, Any]
-    if config.response_format is ResponseFormat.JSON_OBJECT:
-        output_format = {"type": "json_object"}
-    else:
-        output_format = {
-            "type": "json_schema",
-            "name": "action_proposal",
-            "strict": True,
-            "schema": ACTION_OUTPUT_SCHEMA,
-        }
-    return {
-        "model": config.model,
-        "instructions": _SYSTEM_INSTRUCTION,
-        "input": json.dumps(
-            decision_observation(context),
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ),
-        "text": {"format": output_format},
-    }
-
-
-def _world_event_responses_payload(
-    config: BYOKConfig, day: int, context: Mapping[str, Any]
-) -> dict[str, Any]:
-    output_format: dict[str, Any]
-    if config.response_format is ResponseFormat.JSON_OBJECT:
-        output_format = {"type": "json_object"}
-    else:
-        output_format = {
-            "type": "json_schema",
-            "name": "public_world_event_candidates",
-            "strict": True,
-            "schema": PUBLIC_WORLD_EVENT_OUTPUT_SCHEMA,
-        }
-    observation = {"day": day, **dict(context)}
-    return {
-        "model": config.model,
-        "instructions": _WORLD_EVENT_SYSTEM_INSTRUCTION,
-        "input": json.dumps(observation, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-        "text": {"format": output_format},
-    }
-
-
-def _world_event_chat_payload(
-    config: BYOKConfig, day: int, context: Mapping[str, Any]
-) -> dict[str, Any]:
-    observation = {"day": day, **dict(context)}
-    payload: dict[str, Any] = {
-        "model": config.model,
-        "max_tokens": 1200,
-        "messages": [
-            {"role": "system", "content": _WORLD_EVENT_SYSTEM_INSTRUCTION},
-            {
-                "role": "user",
-                "content": json.dumps(observation, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-            },
-        ],
-    }
-    _apply_chat_thinking(config, payload)
-    if config.response_format is ResponseFormat.JSON_OBJECT:
-        payload["response_format"] = {"type": "json_object"}
-    else:
-        payload["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "public_world_event_candidates",
-                "strict": True,
-                "schema": PUBLIC_WORLD_EVENT_OUTPUT_SCHEMA,
-            },
-        }
-    return payload
-
-
-def _chat_payload(config: BYOKConfig, context: DecisionContext) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "model": config.model,
-        "messages": [
-            {"role": "system", "content": _SYSTEM_INSTRUCTION},
-            {
-                "role": "user",
-                "content": json.dumps(
-                    decision_observation(context),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
-            },
-        ],
-    }
-    _apply_chat_thinking(config, payload)
-    if config.response_format is ResponseFormat.JSON_OBJECT:
-        payload["response_format"] = {"type": "json_object"}
-    else:
-        payload["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "action_proposal",
-                "strict": True,
-                "schema": ACTION_OUTPUT_SCHEMA,
-            },
-        }
-    return payload
-
-
-def _apply_chat_thinking(config: BYOKConfig, payload: dict[str, Any]) -> None:
-    if config.thinking_mode is not ThinkingMode.DEFAULT:
-        payload["thinking"] = {"type": config.thinking_mode.value}
-
-
-def _dialogue_responses_payload(
-    config: BYOKConfig, context: DialogueTurnContext
-) -> dict[str, Any]:
-    output_format: dict[str, Any]
-    if config.response_format is ResponseFormat.JSON_OBJECT:
-        output_format = {"type": "json_object"}
-    else:
-        output_format = {
-            "type": "json_schema",
-            "name": "dialogue_line",
-            "strict": True,
-            "schema": DIALOGUE_OUTPUT_SCHEMA,
-        }
-    return {
-        "model": config.model,
-        "instructions": DIALOGUE_SYSTEM_INSTRUCTION,
-        "input": dialogue_input_json(context),
-        "text": {"format": output_format},
-    }
-
-
-def _dialogue_chat_payload(
-    config: BYOKConfig, context: DialogueTurnContext
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "model": config.model,
-        # Thinking consumes completion budget before the final JSON line. A
-        # 256-token cap is enough for a short non-thinking answer but can
-        # truncate the final object when DeepSeek emits reasoning first.
-        "max_tokens": 1024,
-        "messages": [
-            {"role": "system", "content": DIALOGUE_SYSTEM_INSTRUCTION},
-            {"role": "user", "content": dialogue_input_json(context)},
-        ],
-    }
-    _apply_chat_thinking(config, payload)
-    if config.response_format is ResponseFormat.JSON_OBJECT:
-        payload["response_format"] = {"type": "json_object"}
-    else:
-        payload["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "dialogue_line",
-                "strict": True,
-                "schema": DIALOGUE_OUTPUT_SCHEMA,
-            },
-        }
-    return payload
-
-
-def _player_dialogue_responses_payload(
-    config: BYOKConfig, context: PlayerDialogueTurnContext
-) -> dict[str, Any]:
-    output_format: dict[str, Any]
-    if config.response_format is ResponseFormat.JSON_OBJECT:
-        output_format = {"type": "json_object"}
-    else:
-        output_format = {
-            "type": "json_schema",
-            "name": "player_dialogue_line",
-            "strict": True,
-            "schema": PLAYER_DIALOGUE_OUTPUT_SCHEMA,
-        }
-    return {
-        "model": config.model,
-        "instructions": PLAYER_DIALOGUE_SYSTEM_INSTRUCTION,
-        "input": player_dialogue_input_json(context),
-        "text": {"format": output_format},
-    }
-
-
-def _player_dialogue_chat_payload(
-    config: BYOKConfig, context: PlayerDialogueTurnContext
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "model": config.model,
-        # Keep the same headroom as agent dialogue so Thinking does not leave
-        # the player line with an empty or partial JSON response.
-        "max_tokens": 1024,
-        "messages": [
-            {"role": "system", "content": PLAYER_DIALOGUE_SYSTEM_INSTRUCTION},
-            {"role": "user", "content": player_dialogue_input_json(context)},
-        ],
-    }
-    _apply_chat_thinking(config, payload)
-    if config.response_format is ResponseFormat.JSON_OBJECT:
-        payload["response_format"] = {"type": "json_object"}
-    else:
-        payload["response_format"] = {
-            "type": "json_schema",
-            "json_schema": {
-                "name": "player_dialogue_line",
-                "strict": True,
-                "schema": PLAYER_DIALOGUE_OUTPUT_SCHEMA,
-            },
-        }
-    return payload
-
-
-def _extract_responses_output(response: Mapping[str, Any]) -> str | dict[str, Any]:
-    direct = response.get("output_text")
-    if isinstance(direct, str):
-        return direct
-    output = response.get("output")
-    if isinstance(output, list):
-        for item in output:
-            if not isinstance(item, dict):
-                continue
-            content = item.get("content")
-            if not isinstance(content, list):
-                continue
-            for part in content:
-                if not isinstance(part, dict):
-                    continue
-                if isinstance(part.get("json"), dict):
-                    return part["json"]
-                text = part.get("text")
-                if isinstance(text, str):
-                    return text
-    raise BYOKResponseError("Responses payload contained no usable output text")
-
-
-def _extract_chat_output(response: Mapping[str, Any]) -> str | dict[str, Any]:
-    choices = response.get("choices")
-    if not isinstance(choices, list) or not choices:
-        raise BYOKResponseError("chat payload contained no choices")
-    choice = choices[0]
-    if not isinstance(choice, dict) or not isinstance(choice.get("message"), dict):
-        raise BYOKResponseError("chat choice contained no message")
-    message = choice["message"]
-    content = message.get("content")
-    if isinstance(content, dict):
-        return content
-    if isinstance(content, str):
-        return content
-    # A few OpenAI-compatible gateways expose content as structured parts
-    # (the same shape used by the Responses API).  Keep only final text/json
-    # parts; reasoning_content is deliberately not used as an answer.
-    if isinstance(content, list):
-        text_parts: list[str] = []
-        for part in content:
-            if not isinstance(part, dict):
-                continue
-            value = part.get("json")
-            if isinstance(value, dict):
-                return value
-            value = part.get("text")
-            if isinstance(value, str):
-                text_parts.append(value)
-            elif isinstance(part.get("content"), str):
-                text_parts.append(part["content"])
-        if text_parts:
-            return "\n".join(text_parts)
-    if content is None and isinstance(message.get("reasoning_content"), str):
-        raise BYOKResponseError(
-            "chat message contained no final content; reasoning output was not used"
-        )
-    raise BYOKResponseError("chat message contained no usable content")
 
 
 def _as_action_object(raw: str | dict[str, Any]) -> dict[str, Any]:
@@ -931,6 +495,8 @@ class BYOKProvider:
     def __post_init__(self) -> None:
         if not self._api_key or not self._api_key.strip():
             raise BYOKConfigurationError("API key was empty")
+        if not self._api_key.isascii() or not self._api_key.isprintable():
+            raise BYOKConfigurationError("API key contains invalid characters")
 
     def budget_report(self) -> dict[str, object]:
         """Return explainable call-budget counters without exposing credentials."""
@@ -976,21 +542,10 @@ class BYOKProvider:
             raise BYOKValidationError("world event day must be a positive integer")
         if not isinstance(context, Mapping):
             raise BYOKValidationError("world event context must be an object")
-        operation_config = self.config.for_operation("world_events")
-        payload = (
-            _world_event_responses_payload(operation_config, day, context)
-            if operation_config.protocol is APIProtocol.RESPONSES
-            else _world_event_chat_payload(operation_config, day, context)
-        )
-        response = self._request(
-            payload,
-            operation="world_event_candidates",
-            thinking_mode=operation_config.thinking_mode,
-        )
-        raw = (
-            _extract_responses_output(response)
-            if operation_config.protocol is APIProtocol.RESPONSES
-            else _extract_chat_output(response)
+        raw = self._request(
+            self.config.for_operation("world_events"), "world_event_candidates",
+            _WORLD_EVENT_SYSTEM_INSTRUCTION, _input_json({"day": day, **context}),
+            "public_world_event_candidates", PUBLIC_WORLD_EVENT_OUTPUT_SCHEMA, 1200,
         )
         value = _as_world_event_output(raw)
         try:
@@ -1011,31 +566,20 @@ class BYOKProvider:
         return self.generate_public_world_event_candidates(day, context)
 
     def decide(self, context: DecisionContext) -> ActionProposal:
-        operation_config = self.config.for_operation("action")
-        response = self._request(
-            _responses_payload(operation_config, context)
-            if operation_config.protocol is APIProtocol.RESPONSES
-            else _chat_payload(operation_config, context),
-            operation="action",
-            thinking_mode=operation_config.thinking_mode,
-        )
-        raw = (
-            _extract_responses_output(response)
-            if self.config.protocol is APIProtocol.RESPONSES
-            else _extract_chat_output(response)
+        raw = self._request(
+            self.config.for_operation("action"), "action", _SYSTEM_INSTRUCTION,
+            _input_json(decision_observation(context)), "action_proposal", ACTION_OUTPUT_SCHEMA,
         )
         value = _as_action_object(raw)
-        if self.config.response_format is ResponseFormat.JSON_OBJECT:
+        if self.config.response_format is not ResponseFormat.JSON_SCHEMA:
             value = normalize_json_object_output(value)
         return validate_action_output(value, context)
 
     def _request(
-        self,
-        payload: Mapping[str, Any],
-        *,
-        operation: str = "provider_request",
-        thinking_mode: ThinkingMode | None = None,
-    ) -> dict[str, Any]:
+        self, config: BYOKConfig, operation: str, instructions: str, content: str,
+        name: str, schema: Mapping[str, Any], max_tokens: int | None = None,
+    ) -> str | dict[str, Any]:
+        payload = build_payload(config, instructions, content, name, schema, max_tokens)
         if self.calls_used >= self.config.max_calls:
             raise BYOKBudgetExceeded("provider call budget was exhausted")
         self.calls_used += 1
@@ -1046,16 +590,12 @@ class BYOKProvider:
             operation=operation,
             call=call_number,
             model=self.config.model,
-            thinking=(thinking_mode or self.config.thinking_mode).value,
+            thinking=config.thinking_mode.value,
         )
         try:
             response = self.transport.post_json(
                 url=self.config.endpoint,
-                headers={
-                    "Authorization": f"Bearer {self._api_key}",
-                    "Content-Type": "application/json",
-                    "Accept": "application/json",
-                },
+                headers=config.headers(self._api_key),
                 payload=payload,
                 timeout_seconds=self.config.timeout_seconds,
             )
@@ -1074,101 +614,43 @@ class BYOKProvider:
             call=call_number,
             elapsed_ms=round((time.perf_counter() - started) * 1000),
         )
-        return response
+        return extract_output(config.protocol, response)
 
-    def generate_dialogue_line(
-        self, context: DialogueTurnContext
+    def generate_dialogue_line(self, context: DialogueTurnContext) -> DialogueLineDraft:
+        return self._dialogue(context, "dialogue", DIALOGUE_SYSTEM_INSTRUCTION,
+                              dialogue_input_json(context), DIALOGUE_OUTPUT_SCHEMA)
+
+    def generate_player_dialogue_line(self, context: PlayerDialogueTurnContext) -> DialogueLineDraft:
+        return self._dialogue(context, "player_dialogue", PLAYER_DIALOGUE_SYSTEM_INSTRUCTION,
+                              player_dialogue_input_json(context), PLAYER_DIALOGUE_OUTPUT_SCHEMA)
+
+    def _dialogue(
+        self, context: DialogueTurnContext | PlayerDialogueTurnContext,
+        operation: str, instructions: str, content: str, schema: Mapping[str, Any],
     ) -> DialogueLineDraft:
-        operation_config = self.config.for_operation("dialogue")
-        payload = (
-            _dialogue_responses_payload(operation_config, context)
-            if operation_config.protocol is APIProtocol.RESPONSES
-            else _dialogue_chat_payload(operation_config, context)
-        )
-        payloads = [payload]
-        if operation_config.thinking_mode is ThinkingMode.ENABLED:
-            # Some DeepSeek-compatible deployments still truncate or emit
-            # prose for a long Thinking dialogue request. Retry that one line
-            # without reasoning rather than making the whole first day fail.
-            quiet_config = replace(operation_config, thinking_mode=ThinkingMode.DISABLED)
-            payloads.append(
-                _dialogue_responses_payload(quiet_config, context)
-                if quiet_config.protocol is APIProtocol.RESPONSES
-                else _dialogue_chat_payload(quiet_config, context)
-            )
-        elif len(payloads) == 1:
-            payloads.append(payload)
-        for attempt, attempt_payload in enumerate(payloads):
+        config = self.config.for_operation(operation)
+        for attempt in range(2):
             try:
-                attempt_mode = ThinkingMode.ENABLED if attempt == 0 and operation_config.thinking_mode is ThinkingMode.ENABLED else ThinkingMode.DISABLED
-                response = self._request(attempt_payload, operation="dialogue", thinking_mode=attempt_mode)
-                raw = (
-                    _extract_responses_output(response)
-                    if self.config.protocol is APIProtocol.RESPONSES
-                    else _extract_chat_output(response)
-                )
+                raw = self._request(config, operation, instructions, content, operation + "_line", schema, 1024)
                 value = _as_action_object(raw)
-                if self.config.response_format is ResponseFormat.JSON_OBJECT:
-                    try:
-                        value = normalize_dialogue_output(value)
-                    except ValueError:
-                        raise BYOKValidationError(
-                            f"dialogue output validation failed ({_safe_output_shape(value)})"
-                        ) from None
                 try:
+                    if config.response_format is not ResponseFormat.JSON_SCHEMA:
+                        value = normalize_dialogue_output(value)
+                    if isinstance(context, PlayerDialogueTurnContext):
+                        return validate_player_dialogue_output(value, context)
                     return validate_dialogue_output(value, context)
                 except ValueError:
+                    label = operation.replace("_", " ")
                     raise BYOKValidationError(
-                        f"dialogue output validation failed ({_safe_output_shape(value)})"
+                        f"{label} output validation failed ({_safe_output_shape(value)})"
                     ) from None
             except (BYOKResponseError, BYOKValidationError):
-                if attempt == len(payloads) - 1 or self.calls_used >= self.config.max_calls:
+                if attempt or self.calls_used >= config.max_calls:
                     raise
+                if config.thinking_mode is ThinkingMode.ENABLED:
+                    config = replace(config, thinking_mode=ThinkingMode.DISABLED)
         raise AssertionError("unreachable dialogue retry state")
 
-    def generate_player_dialogue_line(
-        self, context: PlayerDialogueTurnContext
-    ) -> DialogueLineDraft:
-        operation_config = self.config.for_operation("player_dialogue")
-        payload = (
-            _player_dialogue_responses_payload(operation_config, context)
-            if operation_config.protocol is APIProtocol.RESPONSES
-            else _player_dialogue_chat_payload(operation_config, context)
-        )
-        payloads = [payload]
-        if operation_config.thinking_mode is ThinkingMode.ENABLED:
-            quiet_config = replace(operation_config, thinking_mode=ThinkingMode.DISABLED)
-            payloads.append(
-                _player_dialogue_responses_payload(quiet_config, context)
-                if quiet_config.protocol is APIProtocol.RESPONSES
-                else _player_dialogue_chat_payload(quiet_config, context)
-            )
-        elif len(payloads) == 1:
-            payloads.append(payload)
-        for attempt, attempt_payload in enumerate(payloads):
-            try:
-                attempt_mode = ThinkingMode.ENABLED if attempt == 0 and operation_config.thinking_mode is ThinkingMode.ENABLED else ThinkingMode.DISABLED
-                response = self._request(attempt_payload, operation="player_dialogue", thinking_mode=attempt_mode)
-                raw = (
-                    _extract_responses_output(response)
-                    if self.config.protocol is APIProtocol.RESPONSES
-                    else _extract_chat_output(response)
-                )
-                value = _as_action_object(raw)
-                if self.config.response_format is ResponseFormat.JSON_OBJECT:
-                    try:
-                        value = normalize_dialogue_output(value)
-                    except ValueError:
-                        raise BYOKValidationError(
-                            f"player dialogue output validation failed ({_safe_output_shape(value)})"
-                        ) from None
-                try:
-                    return validate_player_dialogue_output(value, context)
-                except ValueError:
-                    raise BYOKValidationError(
-                        f"player dialogue output validation failed ({_safe_output_shape(value)})"
-                    ) from None
-            except (BYOKResponseError, BYOKValidationError):
-                if attempt == len(payloads) - 1 or self.calls_used >= self.config.max_calls:
-                    raise
-        raise AssertionError("unreachable player dialogue retry state")
+
+def _input_json(value: Mapping[str, Any]) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))

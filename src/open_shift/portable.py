@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import getpass
 import json
 import os
 import re
@@ -13,6 +12,8 @@ import tempfile
 from pathlib import Path
 
 from . import cli
+from .byok import BYOKError, BYOKProvider
+from .provider_profiles import agent_session
 from .data_delta import DataDeltaError, apply_delta
 from .game_data import inspect_game_data
 from .launcher import LauncherError, check_runtime_available
@@ -159,7 +160,9 @@ def run(argv: list[str]) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("game_dir", nargs="?", type=Path)
     parser.add_argument("--agent", action="store_true")
-    parser.add_argument("--check", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--test-provider", action="store_true")
     args = parser.parse_args(argv)
     app = Path(sys.argv[0]).resolve()
     runtime = app.parent
@@ -168,6 +171,13 @@ def run(argv: list[str]) -> int:
         raise ValueError("包版本信息无效，请重新解压。")
     local = Path(os.environ["LOCALAPPDATA"])
     home = local / ("OpenShift-Portable-" + version)
+    profiles = local / "OpenShift" / "providers"
+    if args.test_provider:
+        with agent_session(runtime / "agent.toml", profiles) as config:
+            print("正在发送一条测试请求，不读取存档。")
+            BYOKProvider.from_env(config.to_byok_config()).decide(cli.probe_context())
+            print("连接成功，模型返回的行动通过了游戏规则校验。")
+            return 0
     roots = steam_roots()
     hint = args.game_dir
     if hint is None:
@@ -184,26 +194,22 @@ def run(argv: list[str]) -> int:
     os.environ["OPEN_SHIFT_TIMING_LOG"] = str(home / "timing.log")
     os.environ["OPEN_SHIFT_DIALOGUE_LOG"] = str(home / "dialogue.log")
     options = []
-    if args.agent and not args.check:
-        if not os.environ.get("OPEN_SHIFT_API_KEY"):
-            key = getpass.getpass("DeepSeek API Key（仅本次使用）: ").strip()
-            if not key:
-                raise ValueError("未输入密钥。使用本地模式请双击 Start.cmd。")
-            os.environ["OPEN_SHIFT_API_KEY"] = key
-        options = ["--config", str(runtime / "agent.toml")]
-    else:
-        os.environ.pop("OPEN_SHIFT_API_KEY", None)
-        options = ["--experience-mode", "local"]
     steam = next((root for root in roots if (root / "Steam2.dll").is_file()), None)
     if steam:
         options.extend(["--steam-root", str(steam)])
     runtime_file = local / "VA_11_Hall_A/open-shift-runtime.ini"
+    if not args.check:
+        print("OPEN SHIFT 运行期间请保留此窗口。", flush=True)
+    if args.agent and not args.check:
+        with agent_session(runtime / "agent.toml", profiles) as config:
+            return _launch(home, runtime_file, game, app, [GAME], options + cli.runtime_options(config))
+    os.environ.pop("OPEN_SHIFT_API_KEY", None)
+    options.extend(["--experience-mode", "local"])
     if args.check:
         check_runtime_available(runtime_file)
         with tempfile.TemporaryDirectory(prefix="check-", dir=home) as temp:
             return _launch(Path(temp), Path(temp) / "check.ini", game, app,
                            [sys.executable, str(app), "check-ready"], options)
-    print("OPEN SHIFT 运行期间请保留此窗口。", flush=True)
     return _launch(home, runtime_file, game, app, [GAME], options)
 
 
@@ -224,6 +230,8 @@ def main() -> int:
         return run(sys.argv[1:])
     except (DataDeltaError, PatchContractError) as exc:
         print(f"当前游戏与补丁布局不兼容或补丁已损坏。请确认使用未打其他补丁的 Steam 版。\n{exc}", file=sys.stderr)
-    except (ValueError, OSError, LauncherError) as exc:
+    except (EOFError, KeyboardInterrupt):
+        print("已取消。", file=sys.stderr)
+    except (ValueError, OSError, LauncherError, BYOKError) as exc:
         print(f"OPEN SHIFT 启动失败：{exc}", file=sys.stderr)
     return 1

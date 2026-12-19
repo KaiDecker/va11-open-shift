@@ -3,8 +3,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from enum import Enum
 from pathlib import Path
 
+from .provider_api import DEEPSEEK_MODEL, is_deepseek, resolve_protocol
 from .byok import (
     APIProtocol,
     BYOKConfig,
@@ -22,7 +24,7 @@ from .distribution import (
     uninstall_patch,
     verify_patch_output,
 )
-from .runtime_config import ExperienceMode, RuntimeConfigError, load_runtime_config
+from .runtime_config import ExperienceMode, RuntimeConfig, RuntimeConfigError, load_runtime_config
 from .world_bridge import WorldSceneService
 from .launcher import LauncherError, RuntimeSession, build_launch_config
 from .game_data import (
@@ -84,49 +86,20 @@ def _build_parser() -> argparse.ArgumentParser:
         "probe-provider",
         help="make exactly one BYOK decision call without writing a world database",
     )
-    probe.add_argument("--base-url", required=True)
-    probe.add_argument("--model", required=True)
-    probe.add_argument(
-        "--protocol",
-        choices=[protocol.value for protocol in APIProtocol],
-        default=APIProtocol.CHAT_COMPLETIONS.value,
-    )
-    probe.add_argument("--api-key-env", default="OPEN_SHIFT_API_KEY")
-    probe.add_argument("--timeout", type=float, default=30.0)
-    probe.add_argument(
-        "--thinking",
-        choices=[mode.value for mode in ThinkingMode],
-        default=ThinkingMode.DEFAULT.value,
-    )
-    probe.add_argument(
-        "--response-format",
-        choices=[response_format.value for response_format in ResponseFormat],
-        default=ResponseFormat.JSON_OBJECT.value,
-        help="use json_object for providers without strict JSON Schema support",
-    )
     dialogue_probe = subparsers.add_parser(
         "probe-dialogue",
         help="make exactly one private Agent dialogue call without writing a database",
     )
-    dialogue_probe.add_argument("--base-url", required=True)
-    dialogue_probe.add_argument("--model", required=True)
-    dialogue_probe.add_argument(
-        "--protocol",
-        choices=[protocol.value for protocol in APIProtocol],
-        default=APIProtocol.CHAT_COMPLETIONS.value,
-    )
-    dialogue_probe.add_argument("--api-key-env", default="OPEN_SHIFT_API_KEY")
-    dialogue_probe.add_argument("--timeout", type=float, default=30.0)
-    dialogue_probe.add_argument(
-        "--thinking",
-        choices=[mode.value for mode in ThinkingMode],
-        default=ThinkingMode.DEFAULT.value,
-    )
-    dialogue_probe.add_argument(
-        "--response-format",
-        choices=[response_format.value for response_format in ResponseFormat],
-        default=ResponseFormat.JSON_OBJECT.value,
-    )
+    for command in (probe, dialogue_probe):
+        command.add_argument("--base-url", required=True)
+        command.add_argument("--model", required=True)
+        command.add_argument("--protocol", choices=[item.value for item in APIProtocol])
+        command.add_argument("--api-key-env", default="OPEN_SHIFT_API_KEY")
+        command.add_argument("--timeout", type=float, default=30.0)
+        command.add_argument("--thinking", choices=[item.value for item in ThinkingMode],
+                             default=ThinkingMode.DEFAULT.value)
+        command.add_argument("--response-format", choices=[item.value for item in ResponseFormat],
+                             default=ResponseFormat.JSON_OBJECT.value)
     bridge = subparsers.add_parser(
         "serve-bridge",
         help="serve the loopback-only GameMaker bridge",
@@ -135,70 +108,47 @@ def _build_parser() -> argparse.ArgumentParser:
     bridge.add_argument("--port", type=int, default=8711)
     bridge.add_argument("--token-env", default="OPEN_SHIFT_BRIDGE_TOKEN")
     bridge.add_argument("--world-db", type=Path)
-    bridge.add_argument("--native-save-dir", type=Path)
-    bridge.add_argument("--paired-save-dir", type=Path)
-    bridge.add_argument("--seed", type=int, default=7)
-    bridge.add_argument("--advance-minutes", type=int, default=1440)
-    bridge.add_argument("--prefetch-days", type=int, choices=(0, 1), default=0)
-    bridge.add_argument(
-        "--experience-mode",
-        choices=[mode.value for mode in ExperienceMode],
-        default=ExperienceMode.AGENT.value,
-        help="dialogue experience: local deterministic mode or Agent/API mode",
-    )
-    bridge.add_argument("--provider-base-url")
-    bridge.add_argument("--provider-model")
-    bridge.add_argument("--provider-protocol", choices=[item.value for item in APIProtocol])
-    bridge.add_argument("--provider-response-format", choices=[item.value for item in ResponseFormat])
-    bridge.add_argument("--provider-api-key-env", default="OPEN_SHIFT_API_KEY")
-    bridge.add_argument("--provider-timeout", type=float, default=30.0)
-    bridge.add_argument("--provider-max-calls", type=int, default=100000)
-    bridge.add_argument("--provider-required", action="store_true")
-    bridge.add_argument(
-        "--provider-thinking",
-        choices=[mode.value for mode in ThinkingMode],
-        default=ThinkingMode.DEFAULT.value,
-    )
     launch = subparsers.add_parser(
         "launch",
         help="start the local world bridge and a copied GameMaker game",
     )
     launch.add_argument("--db", type=Path, required=True)
-    launch.add_argument("--native-save-dir", type=Path)
-    launch.add_argument("--paired-save-dir", type=Path)
     launch.add_argument("--runtime-file", type=Path, required=True)
     launch.add_argument("--game-cwd", type=Path, required=True)
     launch.add_argument("--game-command", nargs="+", required=True)
     launch.add_argument("--steam-root", type=Path)
     launch.add_argument("--steam-app-id", type=int)
-    launch.add_argument("--seed", type=int, default=7)
     launch.add_argument("--port", type=int, default=0)
-    launch.add_argument("--advance-minutes", type=int, default=1440)
-    launch.add_argument("--prefetch-days", type=int, choices=(0, 1), default=0)
-    launch.add_argument(
-        "--experience-mode",
-        choices=[mode.value for mode in ExperienceMode],
-        default=ExperienceMode.AGENT.value,
-        help="dialogue experience: local deterministic mode or Agent/API mode",
-    )
     launch.add_argument("--config", type=Path)
     launch.add_argument("--health-timeout", type=float, default=10.0)
     launch.add_argument("--bridge-command", nargs="+")
-    launch.add_argument("--provider-base-url")
-    launch.add_argument("--provider-model")
-    launch.add_argument("--provider-protocol", choices=[item.value for item in APIProtocol])
-    launch.add_argument("--provider-response-format", choices=[item.value for item in ResponseFormat])
-    launch.add_argument("--provider-api-key-env", default="OPEN_SHIFT_API_KEY")
-    launch.add_argument("--provider-timeout", type=float, default=30.0)
-    launch.add_argument("--provider-max-calls", type=int, default=100000)
-    launch.add_argument("--provider-required", action="store_true")
     launch.add_argument("--prepare-before-game", action="store_true")
     launch.add_argument("--prepare-timeout", type=float, default=600.0)
-    launch.add_argument(
-        "--provider-thinking",
-        choices=[mode.value for mode in ThinkingMode],
-        default=ThinkingMode.DEFAULT.value,
-    )
+    for command in (bridge, launch):
+        command.add_argument("--native-save-dir", type=Path)
+        command.add_argument("--paired-save-dir", type=Path)
+        command.add_argument("--seed", type=int, default=7)
+        command.add_argument("--advance-minutes", type=int, default=1440)
+        command.add_argument("--prefetch-days", type=int, choices=(0, 1), default=0)
+        command.add_argument(
+            "--experience-mode",
+            choices=[mode.value for mode in ExperienceMode],
+            default=ExperienceMode.AGENT.value,
+            help="dialogue experience: local deterministic mode or Agent/API mode",
+        )
+        command.add_argument("--provider-base-url")
+        command.add_argument("--provider-model")
+        command.add_argument("--provider-protocol", choices=[item.value for item in APIProtocol])
+        command.add_argument("--provider-response-format", choices=[item.value for item in ResponseFormat])
+        command.add_argument("--provider-api-key-env", default="OPEN_SHIFT_API_KEY")
+        command.add_argument("--provider-timeout", type=float, default=30.0)
+        command.add_argument("--provider-max-calls", type=int, default=100000)
+        command.add_argument("--provider-required", action="store_true")
+        command.add_argument(
+            "--provider-thinking",
+            choices=[mode.value for mode in ThinkingMode],
+            default=ThinkingMode.DEFAULT.value,
+        )
     inventory = subparsers.add_parser(
         "inspect-game-data",
         help="read a data.win and print a names-only inventory",
@@ -320,7 +270,7 @@ def _diagnose_world(args: argparse.Namespace) -> int:
     return 0
 
 
-def _probe_context() -> DecisionContext:
+def probe_context() -> DecisionContext:
     dana = AgentState("dana", "Dana", "home", 90, 0.2, "steady", 480)
     dorothy = AgentState("dorothy", "Dorothy", "work", 25, 0.35, "playful", 600)
     return DecisionContext(
@@ -334,19 +284,22 @@ def _probe_context() -> DecisionContext:
     )
 
 
+def _probe_client(args: argparse.Namespace) -> BYOKProvider:
+    return BYOKProvider.from_env(BYOKConfig(
+        base_url=args.base_url,
+        model=args.model,
+        protocol=resolve_protocol(args.base_url, args.protocol),
+        response_format=ResponseFormat(args.response_format),
+        timeout_seconds=args.timeout,
+        api_key_env=args.api_key_env,
+        max_calls=1,
+        thinking_mode=ThinkingMode(args.thinking),
+    ))
+
+
 def _probe_provider(args: argparse.Namespace) -> int:
     try:
-        config = BYOKConfig(
-            base_url=args.base_url,
-            model=args.model,
-            protocol=APIProtocol(args.protocol),
-            response_format=ResponseFormat(args.response_format),
-            timeout_seconds=args.timeout,
-            api_key_env=args.api_key_env,
-            max_calls=1,
-            thinking_mode=ThinkingMode(args.thinking),
-        )
-        action = BYOKProvider.from_env(config).decide(_probe_context())
+        action = _probe_client(args).decide(probe_context())
     except BYOKError as exc:
         print(f"Provider probe failed: {exc}", file=sys.stderr)
         return 1
@@ -367,7 +320,7 @@ def _probe_provider(args: argparse.Namespace) -> int:
 
 
 def _probe_dialogue(args: argparse.Namespace) -> int:
-    decision = _probe_context()
+    decision = probe_context()
     decision = DecisionContext(
         tick=decision.tick,
         seed=decision.seed,
@@ -396,19 +349,7 @@ def _probe_dialogue(args: argparse.Namespace) -> int:
         participant_ids=("dana", "dorothy"),
     )
     try:
-        provider = BYOKProvider.from_env(
-            BYOKConfig(
-                base_url=args.base_url,
-                model=args.model,
-                protocol=APIProtocol(args.protocol),
-                response_format=ResponseFormat(args.response_format),
-                timeout_seconds=args.timeout,
-                api_key_env=args.api_key_env,
-                max_calls=1,
-                thinking_mode=ThinkingMode(args.thinking),
-            )
-        )
-        line = provider.generate_dialogue_line(context)
+        line = _probe_client(args).generate_dialogue_line(context)
     except BYOKError as exc:
         print(f"Dialogue probe failed: {exc}", file=sys.stderr)
         return 1
@@ -597,20 +538,18 @@ def _provider_factory(args: argparse.Namespace):
         # explicitly configured Agent provider still requires its key below.
         return None
     provider_model = args.provider_model
-    if args.provider_base_url and provider_model is None and "deepseek.com" in args.provider_base_url:
-        provider_model = "deepseek-v4-flash"
+    protocol = resolve_protocol(args.provider_base_url or "", args.provider_protocol)
+    deepseek = protocol is APIProtocol.CHAT_COMPLETIONS and is_deepseek(args.provider_base_url or "")
+    if deepseek and provider_model is None:
+        provider_model = DEEPSEEK_MODEL
     if not args.provider_base_url or not provider_model:
         raise BYOKError(
             "provider-base-url and provider-model must be supplied together"
         )
-    protocol = APIProtocol(args.provider_protocol or APIProtocol.CHAT_COMPLETIONS.value)
     response_format = ResponseFormat(
         args.provider_response_format or ResponseFormat.JSON_OBJECT.value
     )
 
-    thinking_mode = ThinkingMode(args.provider_thinking)
-    if provider_model == "deepseek-v4-flash" and thinking_mode is ThinkingMode.DEFAULT:
-        thinking_mode = ThinkingMode.DISABLED
     try:
         provider = BYOKProvider.from_env(
             BYOKConfig(
@@ -621,7 +560,7 @@ def _provider_factory(args: argparse.Namespace):
                 timeout_seconds=args.provider_timeout,
                 api_key_env=args.provider_api_key_env,
                 max_calls=args.provider_max_calls,
-                thinking_mode=thinking_mode,
+                thinking_mode=ThinkingMode(args.provider_thinking),
             )
         )
     except BYOKConfigurationError:
@@ -629,26 +568,42 @@ def _provider_factory(args: argparse.Namespace):
             raise
         # A missing optional key must not prevent the local bridge from
         # starting. The world remains playable with deterministic dialogue;
-        # setting the key enables the configured DeepSeek provider.
+        # setting the key enables the configured provider.
         return lambda: MockProvider()
 
     return lambda: provider
 
 
+def runtime_options(settings: RuntimeConfig | argparse.Namespace) -> list[str]:
+    """Forward a validated profile or CLI flags without putting credentials in argv."""
+    timeout = settings.provider_timeout_seconds if isinstance(settings, RuntimeConfig) else settings.provider_timeout
+    options = []
+    for flag, value in (
+        ("--provider-base-url", settings.provider_base_url),
+        ("--provider-model", settings.provider_model),
+        ("--provider-protocol", settings.provider_protocol),
+        ("--provider-response-format", settings.provider_response_format),
+        ("--provider-api-key-env", settings.provider_api_key_env),
+        ("--provider-timeout", timeout),
+        ("--provider-max-calls", settings.provider_max_calls),
+        ("--provider-thinking", settings.provider_thinking),
+        ("--experience-mode", settings.experience_mode),
+        ("--prefetch-days", settings.prefetch_days),
+    ):
+        if value is not None:
+            options.extend([flag, value.value if isinstance(value, Enum) else str(value)])
+    return options
+
+
 def _launch(args: argparse.Namespace) -> int:
     try:
-        if args.config is not None:
-            runtime = load_runtime_config(args.config)
-            args.prefetch_days = runtime.prefetch_days
-            args.provider_base_url = runtime.provider_base_url
-            args.provider_model = runtime.provider_model
-            args.provider_protocol = runtime.provider_protocol.value
-            args.provider_response_format = runtime.provider_response_format.value
-            args.provider_api_key_env = runtime.provider_api_key_env
-            args.provider_timeout = runtime.provider_timeout_seconds
-            args.provider_max_calls = runtime.provider_max_calls
-            args.provider_thinking = runtime.provider_thinking.value
-            args.experience_mode = runtime.experience_mode.value
+        options = runtime_options(load_runtime_config(args.config) if args.config else args)
+        if args.provider_required:
+            options.append("--provider-required")
+        if args.native_save_dir:
+            options.extend(["--native-save-dir", str(args.native_save_dir)])
+        if args.paired_save_dir:
+            options.extend(["--paired-save-dir", str(args.paired_save_dir)])
         config = build_launch_config(
             db_path=args.db,
             runtime_file=args.runtime_file,
@@ -663,36 +618,7 @@ def _launch(args: argparse.Namespace) -> int:
             prepare_story_before_game=args.prepare_before_game,
             story_prepare_timeout_seconds=args.prepare_timeout,
             bridge_command=tuple(args.bridge_command or ()),
-            bridge_extra_args=tuple(
-                item
-                for pair in (
-                    ("--provider-base-url", args.provider_base_url),
-                    ("--provider-model", args.provider_model),
-                    ("--provider-protocol", args.provider_protocol),
-                    ("--provider-response-format", args.provider_response_format),
-                    ("--provider-api-key-env", args.provider_api_key_env),
-                    ("--provider-timeout", str(args.provider_timeout)),
-                    ("--provider-max-calls", str(args.provider_max_calls)),
-                    ("--provider-thinking", args.provider_thinking),
-                    ("--experience-mode", args.experience_mode),
-                    (
-                        "--provider-required",
-                        "" if args.provider_required else None,
-                    ),
-                    ("--prefetch-days", str(args.prefetch_days)),
-                    (
-                        "--native-save-dir",
-                        str(args.native_save_dir) if args.native_save_dir else None,
-                    ),
-                    (
-                        "--paired-save-dir",
-                        str(args.paired_save_dir) if args.paired_save_dir else None,
-                    ),
-                )
-                if pair[1] is not None
-                for item in pair
-                if item != ""
-            ),
+            bridge_extra_args=tuple(options),
         )
         return RuntimeSession(config).run()
     except (LauncherError, PairedSaveError, OSError, ValueError) as exc:

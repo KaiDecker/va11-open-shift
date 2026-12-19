@@ -12,7 +12,7 @@ OPEN SHIFT 是一个基于 VA-11 HALL-A Windows 版的社区 Mod。它发生在�
 - 在酒吧接待顾客、按订单调酒，并看到顾客的反应；
 - 体验每天不同的对白和世界状态；
 - 从第一天继续到第二天，并在中场休息时保存进度；
-- 启动器可选择本地无 API 模式（口味点单 + 调酒流程）或 Agent / DeepSeek 模式（动态事件与对白）；两者都保留原版营业、存档和跨日流程。
+- 启动器可选择本地无 API 模式（口味点单 + 调酒流程）或 Agent 在线模式（动态事件与对白）；两者都保留原版营业、存档和跨日流程。
 
 这是一个仍在开发中的 Windows 公开预览版。对话数量和人物关系还会继续调整，当前版本适合体验和反馈，不代表最终完成度。
 
@@ -41,7 +41,7 @@ OPEN SHIFT 是一个基于 VA-11 HALL-A Windows 版的社区 Mod。它发生在�
 目前只支持 Windows。你需要：
 
 - 自己购买并安装的 VA-11 HALL-A Steam 版本；
-- 仅在选择 Agent 模式时需要自己的 DeepSeek API Key，本地模式无需密钥；
+- 仅在选择 Agent 模式时需要所选服务的 API Key，本地模式无需密钥；
 - 一台能够运行原版游戏的 Windows x64 电脑。
 
 ### 便携测试包
@@ -53,6 +53,21 @@ OPEN SHIFT 是一个基于 VA-11 HALL-A Windows 版的社区 Mod。它发生在�
 - 找不到游戏时，把游戏文件夹拖到 `Start.cmd` 上。自检用 `extras/Check.cmd`，在线模式用 `extras/Agent.cmd`。
 
 完整说明见[便携包快速开始](packaging/PORTABLE.txt)。[Releases](https://github.com/KaiDecker/va11-open-shift/releases) 中使用 `OpenShiftSetup.exe` 的旧预览包仍按[安装器说明](packaging/INSTALL.md)操作。
+
+### 使用官方 API 或中转站
+
+新版便携包中运行 `extras/Agent.cmd`。按回车沿用默认的 DeepSeek，或选择 OpenAI、Claude、Gemini，按服务商提供的名称填写模型 ID。选择「自定义 / 中转站」时，粘贴完整接口地址即可识别协议。只填基础地址时，请保留服务商要求的版本路径（如 `/v1`），再按提示选择协议。
+
+| 服务使用的协议 | 完整地址示例 |
+| --- | --- |
+| Chat Completions | `https://gateway.example/v1/chat/completions` |
+| Responses | `https://gateway.example/v1/responses` |
+| Claude Messages | `https://gateway.example/v1/messages` |
+
+- 如果服务拒绝 `response_format`，用自定义入口选择「兼容模式」。游戏仍会检查返回的 JSON。
+- 给配置取名后，下次可以按编号切换。名称留空只用一次。配置位于 `%LOCALAPPDATA%\OpenShift\providers`，可编辑或删除对应的 TOML 文件。
+- 确认窗口显示的目标地址可信后再输入密钥。服务会收到游戏上下文。便携包不保存密钥，只有 DeepSeek 官方地址会复用 `OPEN_SHIFT_API_KEY`。
+- 想先测试连接，在包目录运行 `.\extras\Agent.cmd --test-provider`。它会发出一次可能计费的示例请求，校验返回的行动，不读取游戏存档。离线自检仍用 `extras/Check.cmd`。
 
 ## 遇到问题
 

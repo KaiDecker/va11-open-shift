@@ -110,6 +110,24 @@ class PortableTests(unittest.TestCase):
             portable.prepare_game(self.source, self.runtime, self.home)
         self.assertFalse(self.home.exists())
 
+    def test_agent_launch_forwards_profile_but_not_secret(self) -> None:
+        (self.runtime / "agent.toml").write_text(
+            '[provider]\nbase_url="https://api.deepseek.com"\nmodel="deepseek-v4-flash"'
+        )
+        with (patch.dict(os.environ, LOCALAPPDATA=str(self.root), OPEN_SHIFT_API_KEY="original"),
+              patch.object(sys, "argv", [str(self.runtime / "open-shift.pyz")]),
+              patch.object(portable, "steam_roots", return_value=[]),
+              patch("builtins.input", side_effect=["5", "https://gateway.test/v1", "2", "relay", "", ""]),
+              patch("getpass.getpass", return_value="private-key"),
+              patch.object(portable.cli, "RuntimeSession") as session):
+            session.return_value.run.return_value = 0
+            self.assertEqual(portable.run(["--agent", str(self.source)]), 0)
+            args = session.call_args.args[0].bridge_extra_args
+            self.assertNotIn("private-key", str(args))
+            self.assertEqual(args[args.index("--provider-protocol") + 1], "responses")
+            self.assertEqual(args[args.index("--experience-mode") + 1], "agent")
+            self.assertEqual(os.environ["OPEN_SHIFT_API_KEY"], "original")
+
     def test_check_uses_disposable_database_and_runtime_file(self) -> None:
         with patch.dict(os.environ, LOCALAPPDATA=str(self.root)), \
                 patch.object(sys, "argv", [str(self.runtime / "open-shift.pyz")]), \
