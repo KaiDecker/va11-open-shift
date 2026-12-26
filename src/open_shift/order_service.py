@@ -6,6 +6,7 @@ import json
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
+from . import scene_history
 from .bridge import BridgeError, OrderResolution, ScenePackage
 from .drinks import DrinkOrder, DrinkSubmission, ServiceResult, evaluate_service, service_income
 from .scene_dialogue import SceneDialogue
@@ -21,6 +22,7 @@ class ServedOrder:
     topic: str | None
     replay: bool
     resolution_input: str
+    shift_phase: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,24 +41,15 @@ class _DailyOrder:
         )
         store.advance_daily_story_cursor(day, version, self.arrival.node_id, target.node_id)
         store.set_meta("player_shift_income", int(store.get_meta("player_shift_income", "0") or 0) + income)
-        store.set_meta(f"story_scene_node:{target.scene.scene_id}", _json({
-            "day_index": day, "node_id": target.node_id,
-        }))
+        store.set_meta_record(f"story_scene_node:{target.scene.scene_id}", day_index=day, node_id=target.node_id)
 
 
 def _daily_order(store: WorldStore, scene_id: str, order_id: str, version: str) -> _DailyOrder | None:
-    raw = store.get_meta(f"story_scene_node:{scene_id}")
-    if raw is None:
+    reference = scene_history.story_node(store, scene_id, version)
+    if reference is None:
         return None
-    reference = json.loads(raw)
-    if not isinstance(reference, dict):
-        raise ValueError("story scene reference was invalid")
-    day, node_id = int(reference["day_index"]), str(reference["node_id"])
-    record = store.get_daily_story_graph(day, version)
-    if record is None or not isinstance(record["graph"], Mapping):
-        raise ValueError("daily story graph was unavailable during order resolution")
-    graph = DailyStoryGraph.from_dict(record["graph"])
-    arrival = graph.node(node_id)
+    graph, arrival = reference
+    day, node_id = graph.day_index, arrival.node_id
     if arrival.kind is not StoryNodeKind.ARRIVAL_ORDER:
         raise ValueError("story order did not reference an arrival node")
     progress = store.get_daily_story_progress(day, version)
@@ -72,11 +65,9 @@ def _json(value: Any) -> str:
 
 
 def _save_receipt(store: WorldStore, served: ServedOrder, record: dict[str, Any]) -> None:
-    scene = served.resolution.scene
-    record["scene"] = scene.to_dict()
-    store.set_meta(f"bridge_order:{served.order.order_id}", _json(record))
-    store.set_meta(f"bridge_scene:{scene.scene_id}", served.event_id)
-    store.set_meta(f"bridge_scene_payload:{scene.scene_id}", _json(record["scene"]))
+    scene_history.record_scene(
+        store, f"bridge_order:{served.order.order_id}", record, served.resolution.scene, served.event_id,
+    )
 
 
 def commit_order(
@@ -88,28 +79,17 @@ def commit_order(
         raise ValueError("drink must be an object")
     submission = DrinkSubmission.from_dict(request["drink"])
     drink = submission.to_dict()
-    try:
-        source_id = int(store.get_meta(f"bridge_scene:{scene_id}") or "")
-    except ValueError:
-        raise KeyError("scene_id was not issued by the bridge") from None
-    payload = store.get_meta(f"bridge_scene_payload:{scene_id}")
-    if payload is None:
-        raise KeyError("scene payload was not issued by the bridge")
-    order = ScenePackage.from_dict(json.loads(payload)).order
-    if order is None or order.order_id != order_id:
+    issued, source_id = scene_history.issued_scene(store, scene_id)
+    order = issued.order
+    if source_id is None or order is None or order.order_id != order_id:
         raise KeyError("order_id did not belong to the scene")
     if store.get_meta(f"bridge_ack:{scene_id}") is None:
         raise BridgeError(409, "scene_not_acknowledged", "the order scene must be acknowledged before serving a drink")
     daily = _daily_order(store, scene_id, order_id, version)
     topic = daily.arrival.topic if daily else None
-    request_key = f"bridge_order_request:{request['request_id']}"
-    # Match existing receipts, including escaped non-ASCII request data.
-    request_json = json.dumps(dict(request), separators=(",", ":"), sort_keys=True)
+    phase = daily.graph.shift_phase(daily.arrival) if daily else "first_half"
+    scene_history.record_request(store, "order", request)
     resolution_input = _json({"scene_id": scene_id, "order_id": order_id, "drink": drink})
-    prior = store.get_meta(request_key)
-    if prior is not None and prior != request_json:
-        raise BridgeError(409, "request_id_conflict", "request_id was already used with different content")
-    store.set_meta(request_key, request_json)
     receipt = store.get_meta(f"bridge_order:{order_id}")
     if receipt is not None:
         record = json.loads(receipt)
@@ -120,7 +100,9 @@ def commit_order(
         if record.get("scene") is not None:
             scene = ScenePackage.from_dict(record["scene"])
             outcome = OrderResolution(result, scene, int(record.get("income_delta", 0)))
-            return ServedOrder(order, event_id, outcome, topic, replay=True, resolution_input=resolution_input)
+            return ServedOrder(
+                order, event_id, outcome, topic, replay=True, resolution_input=resolution_input, shift_phase=phase,
+            )
         # Older standalone saves can have a committed drink but no response.
         if daily:
             raise ValueError("daily order receipt was missing its scene")
@@ -151,7 +133,7 @@ def commit_order(
     fallback = dialogue.feedback(order, result, event_id, response_id, topic)
     served = ServedOrder(
         order, event_id, OrderResolution(result, fallback, income), topic,
-        replay=False, resolution_input=resolution_input,
+        replay=False, resolution_input=resolution_input, shift_phase=phase,
     )
     _save_receipt(store, served, record)
     return served
@@ -166,6 +148,9 @@ def publish_reaction(store: WorldStore, served: ServedOrder, scene: ScenePackage
         or scene.scene_id != served.resolution.scene.scene_id
     ):
         raise BridgeError(409, "order_already_resolved", "the order resolution changed while generating dialogue")
+    if store.get_meta(f"bridge_ack:{scene.scene_id}") is not None:
+        # A retry may have already displayed and acknowledged the local response.
+        return served.resolution
     outcome = replace(served.resolution, scene=scene)
     _save_receipt(store, replace(served, resolution=outcome), record)
     return outcome

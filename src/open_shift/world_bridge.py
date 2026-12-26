@@ -6,10 +6,11 @@ import json
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from . import event_ledger, narrative, scene_dialogue, story_sources
+from . import event_ledger, narrative, scene_dialogue, scene_history, shift_flow, story_sources
 from .bridge import (
     BridgeError,
     OrderResolution,
@@ -23,7 +24,7 @@ from .event_schedule import (
     _SCHEDULED_PUBLIC_EVENTS as _SCHEDULED_PUBLIC_EVENTS,
     select_scheduled_public_event as select_scheduled_public_event,
 )
-from .diagnostics import emit_dialogue_transcript, emit_timing, monotonic_seconds
+from .diagnostics import emit_timing, monotonic_seconds
 from .drinks import (
     AlcoholRequirement,
     DrinkOrder,
@@ -45,6 +46,7 @@ from .story_graph import (
     DailyStoryGraph,
     StoryGraphNode,
     StoryNodeKind,
+    customer_phase,
 )
 
 
@@ -60,7 +62,6 @@ _NON_NARRATIVE_EVENTS = {
     "provider_error",
 }
 _SHIFT_PHASE_PLAYING = "playing"
-_SHIFT_PHASE_SAVE_REQUIRED = "save_required"
 
 
 class WorldSceneService:
@@ -207,34 +208,29 @@ class WorldSceneService:
         if migration is not None:
             emit_timing("story_graph_migrated", **migration)
 
+    def _event_provider(self, day: int) -> tuple[ModelProvider | None, Exception | None]:
+        try:
+            return self.provider_factory(), None
+        except Exception as exc:
+            self._report_error("world event provider unavailable", exc)
+            emit_timing("world_event_generation_fallback", day=day, error_type=type(exc).__name__)
+            return None, exc
+
     def prepare_story_day(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Prepare only deterministic day metadata; dialogue is on-demand."""
 
         with self._lock, WorldStore(self.db_path) as store:
             with store.transaction():
-                self._release_legacy_save_gate(store)
-                self._recover_unacknowledged_settlement(store)
-                day_index = int(store.get_meta("current_story_day", "1") or 1)
+                day_index = shift_flow.resume_day(store)
             self._migrate_story_day(store, day_index)
             self._ensure_city_event_chain(store, day_index)
-            # Entering the bar must never wait for a remote provider when
-            # prefetch is enabled.  Keep the legacy synchronous path when
-            # prefetch is disabled so existing installations retain their
-            # stage-27 behaviour (including DAY13+ provider events).
+            # Without prefetch, only the first visit can request today's provider news.
             event_provider = None
             if (
                 not self.prefetch_days and self.experience_mode == "agent"
                 and store.get_daily_story_progress(day_index, self._story_graph_version()) is None
             ):
-                try:
-                    event_provider = self.provider_factory()
-                except Exception as exc:
-                    emit_timing(
-                        "world_event_generation_fallback",
-                        day=day_index,
-                        error_type=type(exc).__name__,
-                    )
-                    self._report_error("world event provider unavailable", exc)
+                event_provider, _ = self._event_provider(day_index)
             self._ensure_scheduled_public_event(store, event_provider, day=day_index)
             shift_phase = store.get_meta("shift_phase", _SHIFT_PHASE_PLAYING)
             last_completed_story_day = int(
@@ -243,14 +239,9 @@ class WorldSceneService:
             opening_seen = (
                 store.get_meta(f"bridge_ack:opening_day_{day_index}") is not None
             )
-        # The old implementation called the provider for every customer and
-        # every possible drink branch here.  That made entering the room wait
-        # for an entire day's dialogue.  A local skeleton is sufficient for
-        # the cursor/order rules; the selected scene is materialized later by
-        # the scene job worker.
         self.prepare_daily_story_skeleton(day_index)
         if self.prefetch_days:
-            self._prefetch.start(day_index + 1, self.prepare_daily_story_graph)
+            self._prefetch.start(day_index + 1, partial(self._prepare_graph, mode="prefetch"))
         return {
             "world_day": day_index,
             "status": "ready",
@@ -274,12 +265,7 @@ class WorldSceneService:
         public_event = story_sources.public_event_for_day(store, day_index)
         for index, event in enumerate(events, start=1):
             event = story_sources.with_public_context(event, public_event)
-            # The vanilla day-10+ rhythm places the break before the third
-            # customer. Keep that boundary in provider context as well, so
-            # second-half lines do not accidentally reopen the day or talk as
-            # if the jukebox had just been selected. The native jukebox is
-            # reopened separately by the GameMaker break hand-off.
-            shift_phase = "first_half" if index < 3 else "second_half"
+            shift_phase = customer_phase(index)
             prefix = f"day_{day_index}_customer_{index}"
             arrival_id = f"{prefix}_arrival"
             merge_id = f"{prefix}_merge"
@@ -414,13 +400,17 @@ class WorldSceneService:
         return graph
 
     def _publish_daily_story_graph(
-        self, store: WorldStore, graph: DailyStoryGraph
+        self, store: WorldStore, graph: DailyStoryGraph, *, claim: bool = False,
     ) -> DailyStoryGraph:
         """Keep the first playable graph and its cursor, even on a late reply."""
         with store.transaction():
-            cached = self._ready_graph(
-                store.get_daily_story_graph(graph.day_index, graph.generation_version)
-            )
+            if claim:
+                record = store.begin_daily_story_graph(
+                    graph.day_index, graph.generation_version, graph.source_tick, graph.source_event_ids,
+                )
+            else:
+                record = store.get_daily_story_graph(graph.day_index, graph.generation_version)
+            cached = self._ready_graph(record)
             if cached is not None:
                 return cached
             store.complete_daily_story_graph(
@@ -429,101 +419,94 @@ class WorldSceneService:
             return graph
 
     def prepare_daily_story_skeleton(self, day_index: int) -> DailyStoryGraph:
-        """Persist a provider-free day skeleton without making API calls."""
+        """The foreground must always be able to start without a provider."""
+        return self._prepare_graph(day_index, mode="skeleton")
 
-        if isinstance(day_index, bool) or not isinstance(day_index, int) or day_index < 1:
+    def prepare_daily_story_graph(self, day_index: int) -> DailyStoryGraph:
+        """Explicit draft generation, including hypothetical drink responses."""
+        return self._prepare_graph(day_index, mode="draft")
+
+    def _prepare_graph(
+        self, day: int, *, mode: Literal["skeleton", "prefetch", "draft"],
+    ) -> DailyStoryGraph:
+        if isinstance(day, bool) or not isinstance(day, int) or day < 1:
             raise ValueError("day_index must be a positive integer")
-        with self._lock, WorldStore(self.db_path) as store:
-            self._ensure_city_event_chain(store, day_index)
-            self._migrate_story_day(store, day_index)
-            record = store.get_daily_story_graph(day_index, self._story_graph_version())
+        if self.experience_mode == "local":
+            mode = "skeleton"
+        foreground = mode == "skeleton"
+        version = self._story_graph_version()
+        started = monotonic_seconds()
+        if not foreground:
+            emit_timing("story_graph_start", day=day)
+        lock = self._lock if foreground else self._provider_generation_lock
+        with lock, WorldStore(self.db_path) as store:
+            self._ensure_city_event_chain(store, day)
+            self._migrate_story_day(store, day)
+            record = store.get_daily_story_graph(day, version)
             cached = self._ready_graph(record)
             if cached is not None:
+                if not foreground:
+                    emit_timing(
+                        "story_graph_ready_cached", day=day, elapsed_ms=round((monotonic_seconds() - started) * 1000),
+                    )
                 return cached
-            self._engine(store, MockProvider())
-            self._ensure_day_one_public_events(store, day_index)
-            event_ledger.ensure_character_story_events(store, day_index)
-            self._ensure_scheduled_public_event(store, day=day_index)
+
+            if record is None or foreground:
+                self._engine(store, MockProvider())
+                self._ensure_day_one_public_events(store, day)
+                event_ledger.ensure_character_story_events(store, day)
+            provider, provider_error = (None, None) if foreground else self._event_provider(day)
+            # Select news before taking the snapshot. A retry must reuse its original sources.
+            self._ensure_scheduled_public_event(store, provider, day=day)
             if record is None:
-                source_events = story_sources.daily_sources(store, day_index)
-                source_tick = store.current_tick
-                source_event_ids = tuple(int(event["event_id"]) for event in source_events)
+                tick = store.current_tick
+                events = story_sources.daily_sources(store, day)
             else:
-                source_tick = int(record["source_tick"])
-                source_event_ids = tuple(record["source_event_ids"])
-                source_events = tuple(
-                    self._find_event(store, event_id) for event_id in source_event_ids
-                )
+                tick = int(record["source_tick"])
+                events = tuple(self._find_event(store, event_id) for event_id in record["source_event_ids"])
             names = {agent.agent_id: agent.display_name for agent in store.list_agents()}
-            graph = self._build_daily_story_graph(
-                store, day_index, source_tick, source_events, names
-            )
-            # A worker can finish or fail while this local graph is being
-            # built. Claim and publish together, without a visible draft.
-            with store.transaction():
-                record = store.begin_daily_story_graph(
-                    day_index, self._story_graph_version(), source_tick, source_event_ids
+            if foreground:
+                graph = self._build_daily_story_graph(store, day, tick, events, names)
+                # Claim and publish together, without exposing a partial foreground graph.
+                graph = self._publish_daily_story_graph(store, graph, claim=True)
+                emit_timing("story_skeleton_ready", day=day, customer_count=len(events))
+                return graph
+
+            source_ids = tuple(int(event["event_id"]) for event in events)
+            cached = self._ready_graph(store.begin_daily_story_graph(day, version, tick, source_ids))
+            if cached is not None:
+                return cached
+            try:
+                if provider_error is not None and not (self.prefetch_days and self.allow_provider_fallback):
+                    raise provider_error
+                # Prefetch selects tomorrow's news and orders only. Dialogue needs live memories.
+                engine = self._engine(store, provider) if mode == "draft" and provider is not None else None
+                try:
+                    graph = self._build_daily_story_graph(store, day, tick, events, names, engine)
+                except BYOKError as exc:
+                    if not self.allow_provider_fallback:
+                        raise
+                    self._report_error("daily story provider fallback", exc)
+                    emit_timing("story_graph_provider_fallback", day=day, error_type=type(exc).__name__)
+                    graph = self._build_daily_story_graph(store, day, tick, events, names)
+                graph = self._publish_daily_story_graph(store, graph)
+                emit_timing(
+                    "story_graph_ready", day=day, customer_count=len(events),
+                    elapsed_ms=round((monotonic_seconds() - started) * 1000),
                 )
-                cached = self._ready_graph(record)
-                if cached is not None:
-                    return cached
-                store.complete_daily_story_graph(
-                    day_index, graph.generation_version, graph.to_dict()
+                return graph
+            except Exception as exc:
+                with store.transaction():
+                    cached = self._ready_graph(store.get_daily_story_graph(day, version))
+                    if cached is not None:
+                        return cached
+                    store.fail_daily_story_graph(day, version, type(exc).__name__)
+                emit_timing(
+                    "story_graph_error", day=day, error_type=type(exc).__name__,
+                    elapsed_ms=round((monotonic_seconds() - started) * 1000),
                 )
-            emit_timing(
-                "story_skeleton_ready",
-                day=day_index,
-                customer_count=len(source_events),
-            )
-            return graph
-
-    def _recover_unacknowledged_settlement(self, store: WorldStore) -> None:
-        """Commit a settlement whose final client acknowledgement was lost.
-
-        The legacy room can transition home as soon as the final result text is
-        dismissed, destroying the temporary bridge controller before the
-        settlement request or its HTTP callback runs. A completed daily-story
-        cursor is already authoritative, so a subsequent apartment
-        preparation request is a safe recovery point.
-        """
-
-        day_index = int(store.get_meta("current_story_day", "1") or 1)
-        if store.has_completed_daily_story(day_index):
-            self._commit_settlement(store, day_index, recovered=True)
-
-    @staticmethod
-    def _commit_settlement(
-        store: WorldStore, day_index: int, *, recovered: bool = False
-    ) -> None:
-        """Commit the current shift inside the caller's ACK or recovery transaction."""
-        income = int(store.get_meta("player_shift_income", "0") or 0)
-        store.set_meta(f"player_shift_income_day_{day_index}", income)
-        store.set_meta("player_shift_income", 0)
-        store.set_meta("last_completed_story_day", day_index)
-        store.set_meta("current_story_day", day_index + 1)
-        store.set_meta("shift_phase", _SHIFT_PHASE_PLAYING)
-        store.set_current_tick(store.current_tick + DAY_MINUTES)
-        store.append_event(
-            store.current_tick,
-            "player_shift_completed",
-            None,
-            payload={
-                "story_day": day_index,
-                "income": income,
-                "next_story_day": day_index + 1,
-                **({"recovered": True} if recovered else {}),
-            },
-        )
-
-    @staticmethod
-    def _release_legacy_save_gate(store: WorldStore) -> None:
-        """Make Stage 10 worlds playable without requiring a new paired save."""
-
-        if (
-            store.get_meta("shift_phase", _SHIFT_PHASE_PLAYING)
-            == _SHIFT_PHASE_SAVE_REQUIRED
-        ):
-            store.set_meta("shift_phase", _SHIFT_PHASE_PLAYING)
+                self._report_error("daily story graph generation", exc)
+                raise
 
     @staticmethod
     def _candidate_result(
@@ -548,144 +531,6 @@ class WorldSceneService:
             alcoholic,
         )
 
-    def prepare_daily_story_graph(self, day_index: int) -> DailyStoryGraph:
-        """Generate or replay one bounded day without committing draft effects."""
-
-        if isinstance(day_index, bool) or not isinstance(day_index, int) or day_index < 1:
-            raise ValueError("day_index must be a positive integer")
-        if self.experience_mode == "local":
-            # The local experience is fully deterministic and has no reason to
-            # enter the provider generation path used by Agent mode.
-            return self.prepare_daily_story_skeleton(day_index)
-        started = monotonic_seconds()
-        emit_timing("story_graph_start", day=day_index)
-        with self._provider_generation_lock, WorldStore(self.db_path) as store:
-            self._ensure_city_event_chain(store, day_index)
-            self._migrate_story_day(store, day_index)
-            provider: Any | None = None
-            provider_error: Exception | None = None
-            record = store.get_daily_story_graph(
-                day_index, self._story_graph_version()
-            )
-            graph = self._ready_graph(record)
-            if graph is not None:
-                emit_timing(
-                    "story_graph_ready_cached",
-                    day=day_index,
-                    elapsed_ms=round((monotonic_seconds() - started) * 1000),
-                )
-                return graph
-
-            if record is None:
-                self._engine(store, MockProvider())
-                self._ensure_day_one_public_events(store, day_index)
-                event_ledger.ensure_character_story_events(store, day_index)
-                # Materialize the day's provider event before taking the
-                # source-event snapshot.  Otherwise a freshly generated LLM
-                # event would be persisted too late to appear in the graph.
-                try:
-                    provider = self.provider_factory()
-                except Exception as exc:
-                    provider_error = exc
-                    emit_timing(
-                        "world_event_generation_fallback",
-                        day=day_index,
-                        error_type=type(exc).__name__,
-                    )
-                    self._report_error("world event provider unavailable", exc)
-                    if self.prefetch_days == 1 and self.allow_provider_fallback:
-                        provider = MockProvider()
-                self._ensure_scheduled_public_event(store, provider, day=day_index)
-                source_events = story_sources.daily_sources(store, day_index)
-                source_tick = store.current_tick
-                source_event_ids = tuple(
-                    int(event["event_id"]) for event in source_events
-                )
-            else:
-                source_tick = int(record["source_tick"])
-                source_event_ids = tuple(record["source_event_ids"])
-
-            started_record = store.begin_daily_story_graph(
-                day_index, self._story_graph_version(), source_tick, source_event_ids
-            )
-            cached = self._ready_graph(started_record)
-            if cached is not None:
-                return cached
-            try:
-                if provider_error is not None and not (
-                    self.prefetch_days == 1 and self.allow_provider_fallback
-                ):
-                    raise provider_error
-                if provider is None:
-                    provider = self.provider_factory()
-                # A prefetched graph owns its future day's public event.  Do
-                # this only after obtaining the provider so an LLM candidate
-                # request is confined to the daemon worker, never today's
-                # prepare request.
-                self._ensure_scheduled_public_event(
-                    store, provider, day=day_index
-                )
-                engine = self._engine(store, provider)
-                source_events = tuple(
-                    self._find_event(store, event_id)
-                    for event_id in source_event_ids
-                )
-                display_names = {
-                    agent.agent_id: agent.display_name for agent in store.list_agents()
-                }
-                try:
-                    graph = self._build_daily_story_graph(
-                        store,
-                        day_index,
-                        source_tick,
-                        source_events,
-                        display_names,
-                        engine,
-                    )
-                except BYOKError as exc:
-                    if not self.allow_provider_fallback:
-                        raise
-                    # A remote provider is useful for richer drafts, but a
-                    # transient transport/response/budget error must not make
-                    # the player's first O.S. day unplayable. Regenerate the
-                    # bounded graph with deterministic local dialogue; no
-                    # provider text or failed draft is committed.
-                    self._report_error("daily story provider fallback", exc)
-                    emit_timing(
-                        "story_graph_provider_fallback",
-                        day=day_index,
-                        error_type=type(exc).__name__,
-                    )
-                    graph = self._build_daily_story_graph(
-                        store, day_index, source_tick, source_events, display_names
-                    )
-                graph = self._publish_daily_story_graph(store, graph)
-                emit_timing(
-                    "story_graph_ready",
-                    day=day_index,
-                    customer_count=len(source_events),
-                    elapsed_ms=round((monotonic_seconds() - started) * 1000),
-                )
-                return graph
-            except Exception as exc:
-                with store.transaction():
-                    cached = self._ready_graph(
-                        store.get_daily_story_graph(day_index, self._story_graph_version())
-                    )
-                    if cached is not None:
-                        return cached
-                    store.fail_daily_story_graph(
-                        day_index, self._story_graph_version(), type(exc).__name__
-                    )
-                emit_timing(
-                    "story_graph_error",
-                    day=day_index,
-                    elapsed_ms=round((monotonic_seconds() - started) * 1000),
-                    error_type=type(exc).__name__,
-                )
-                self._report_error("daily story graph generation", exc)
-                raise
-
     @staticmethod
     def _find_event(store: WorldStore, event_id: int) -> dict[str, Any]:
         event = store.get_event(event_id)
@@ -693,143 +538,8 @@ class WorldSceneService:
             raise ValueError("persisted bridge event was missing")
         return event
 
-    @staticmethod
-    def _dialogue_memory_summary(
-        scene: ScenePackage, display_names: Mapping[str, str], observer_id: str,
-        *, heard_only: bool = False,
-    ) -> str:
-        """Create an observer-specific recollection instead of a shared transcript."""
-        own_lines = [
-            f"{display_names.get(line.speaker_id, line.speaker_id)}：{line.text}"
-            for line in scene.lines
-            if line.speaker_id == observer_id
-        ]
-        heard_lines = [
-            f"{display_names.get(line.speaker_id, line.speaker_id)}：{line.text}"
-            for line in scene.lines
-            if line.speaker_id is not None
-            and line.speaker_id != observer_id
-            and line.speaker_id in narrative.AGENT_IDS
-        ]
-        if heard_only:
-            heard_text = " / ".join(heard_lines) or "（没有听到其他角色发言）"
-            return f"以{display_names.get(observer_id, observer_id)}的视角，记录这次公开对话中听到的其他角色谈话：{heard_text}"[:480]
-        own_text = " / ".join(own_lines) or "（没有发言）"
-        return f"以{display_names.get(observer_id, observer_id)}的视角，记录这次公开对话中亲自参与的交谈。自己的言行：{own_text}"[:480]
-
-    @staticmethod
-    def _remember_generated_dialogue(
-        store: WorldStore,
-        scene: ScenePackage,
-        source_event_id: int,
-    ) -> None:
-        if not scene.lines:
-            return
-        # Arrival and result scenes may use local fallback line ids.  They
-        # are still real customer conversations and should feed later
-        # continuity; ambient/interlude scenes must remain out of memory.
-        is_customer_scene = scene.order is not None or "_customer_" in scene.scene_id
-        if not is_customer_scene and not all(
-            line.line_id.startswith("dialogue_") for line in scene.lines
-        ):
-            return
-        speakers = tuple(dict.fromkeys(line.speaker_id for line in scene.lines))
-        source_event = store.get_event(source_event_id)
-        event_payload = source_event.get("payload", {}) if source_event else {}
-        event_participants = event_payload.get("participants", [])
-        if not isinstance(event_participants, (list, tuple)):
-            event_participants = []
-        known_participants = tuple(
-            dict.fromkeys(
-                item
-                for item in (
-                    *speakers,
-                    *event_participants,
-                )
-                if item in narrative.AGENT_IDS
-            )
-        )
-        participants = known_participants
-        if not participants:
-            return
-        display_names = {
-            agent.agent_id: agent.display_name for agent in store.list_agents()
-        }
-        memory_event_id = store.append_event(
-            store.current_tick,
-            "agent_dialogue_completed",
-            participants[0],
-            participants[1] if len(participants) > 1 else None,
-            {
-                "scene_id": scene.scene_id,
-                "source_event_id": source_event_id,
-                "participants": list(speakers),
-                "summary": f"参与者：{', '.join(speakers)}；已为每位在场角色保存独立视角摘要。",
-            },
-        )
-        tags = {"dialogue", "va11_hall_a", *speakers}
-        for participant_id in participants:
-            own_lines = sum(1 for line in scene.lines if line.speaker_id == participant_id)
-            heard_lines = sum(
-                1 for line in scene.lines
-                if line.speaker_id in narrative.AGENT_IDS and line.speaker_id != participant_id
-            )
-            if own_lines:
-                store.append_memory(
-                    participant_id,
-                    memory_event_id,
-                    0.75,
-                    WorldSceneService._dialogue_memory_summary(scene, display_names, participant_id),
-                    tags,
-                    source_type="direct",
-                    confidence=0.95,
-                    visibility="participants",
-                    canonical_key=f"dialogue:{scene.scene_id}:{participant_id}:direct",
-                )
-            if heard_lines:
-                store.append_memory(
-                    participant_id,
-                    memory_event_id,
-                    0.65,
-                    WorldSceneService._dialogue_memory_summary(
-                        scene, display_names, participant_id, heard_only=True
-                    ),
-                    tags,
-                    source_type="heard",
-                    confidence=0.82,
-                    visibility="participants",
-                    canonical_key=f"dialogue:{scene.scene_id}:{participant_id}:heard",
-                )
-
-    @staticmethod
-    def _persist_dialogue_transcript(
-        store: WorldStore,
-        *,
-        story_day: int,
-        scene_id: str,
-        lines: list[dict[str, str]],
-    ) -> None:
-        """Write one displayed scene transcript to the event ledger.
-
-        ACKs are normally idempotent already, but keeping an explicit receipt
-        also makes this safe when an older client retries after a partial
-        bridge hand-off.  The transcript contains only rendered line data;
-        prompts, provider responses, and credentials never enter the ledger.
-        The caller holds the store transaction.
-        """
-
-        payload = {
-            "story_day": story_day,
-            "scene_id": scene_id,
-            "lines": lines,
-        }
-        receipt_key = f"dialogue_transcript:{scene_id}"
-        if store.get_meta(receipt_key) is not None:
-            return
-        # Repair a missing legacy receipt without duplicating the displayed lines.
-        if not store.has_transcript(scene_id, story_day, lines):
-            store.append_event(store.current_tick, "dialogue_transcript", None, payload=payload)
-        store.set_meta_record(receipt_key, **payload)
+    _remember_generated_dialogue = staticmethod(scene_history.remember_dialogue)
+    _persist_dialogue_transcript = staticmethod(scene_history.persist_transcript)
 
     @staticmethod
     def _ambient_scene(day_index: int, kind: str) -> ScenePackage:
@@ -924,11 +634,10 @@ class WorldSceneService:
         # even though the cursor is not at customer three anymore.
         break_pending_key = f"break_pending_day_{day_index}"
         break_pending = store.get_meta(break_pending_key) == "1"
-        expected_break_node = f"day_{day_index}_customer_3_arrival"
         if break_pending and (
             progress is None
             or progress["status"] != "active"
-            or progress["current_node_id"] != expected_break_node
+            or progress["current_node_id"] != graph.break_arrival_id
         ):
             store.set_meta(break_pending_key, "0")
             emit_timing(
@@ -967,7 +676,7 @@ class WorldSceneService:
         return None
 
     def _arrival_scene(
-        self, store: WorldStore, day: int, event_id: int, draft: ScenePackage,
+        self, store: WorldStore, day: int, event_id: int, draft: ScenePackage, shift_phase: str,
     ) -> ScenePackage:
         """Only the selected arrival may request fresh provider dialogue."""
         event = story_sources.with_public_context(
@@ -978,7 +687,7 @@ class WorldSceneService:
             engine = None if self.experience_mode == "local" else self._engine(store, self.provider_factory())
             generated = self._dialogue.arrival(
                 event, names, store.current_tick, engine,
-                scene_id=draft.scene_id, order=draft.order,
+                scene_id=draft.scene_id, order=draft.order, shift_phase=shift_phase,
                 validation_fallback_reporter=lambda reason: self._record_scene_validation_fallback(
                     store, scene_id=draft.scene_id, source_event_id=event_id, story_day=day, reason=reason,
                 ),
@@ -1013,7 +722,7 @@ class WorldSceneService:
             event_id = graph.source_event_id(node)
             if cached is not None:
                 return ScenePackage.from_dict(json.loads(cached)), event_id
-            scene = self._arrival_scene(store, graph.day_index, event_id, draft)
+            scene = self._arrival_scene(store, graph.day_index, event_id, draft, graph.shift_phase(node))
             store.set_meta_record(key, **scene.to_dict())
             return scene, event_id
 
@@ -1046,7 +755,7 @@ class WorldSceneService:
         request_json = json.dumps(dict(request), separators=(",", ":"), sort_keys=True)
         version = self._story_graph_version()
         with self._lock, WorldStore(self.db_path) as store:
-            self._release_legacy_save_gate(store)
+            shift_flow.release_legacy_save_gate(store)
             self._ensure_scheduled_public_event(store)
             prior = store.get_meta(key)
             if prior is not None:
@@ -1070,22 +779,12 @@ class WorldSceneService:
                 record.update(story_day=day, story_node_id=node.node_id)
 
             with store.transaction():
-                self._record_scene(store, key, record, scene, source)
+                scene_history.record_scene(store, key, record, scene, source)
                 if "story_node_id" in record:
                     store.set_meta_record(
                         f"story_scene_node:{scene.scene_id}", day_index=day, node_id=record["story_node_id"],
                     )
             return scene
-
-    @staticmethod
-    def _record_scene(
-        store: WorldStore, key: str, record: dict[str, Any], scene: ScenePackage, source: int | str,
-    ) -> None:
-        payload = scene.to_dict()
-        record["scene"] = payload
-        store.set_meta_record(key, **record)
-        store.set_meta(f"bridge_scene:{scene.scene_id}", source)
-        store.set_meta_record(f"bridge_scene_payload:{scene.scene_id}", **payload)
 
     def scene_speaker_hint(self, request: Mapping[str, Any]) -> str | None:
         """Return the next known portrait without constructing a provider."""
@@ -1221,7 +920,7 @@ class WorldSceneService:
                 persisted_scene = latest.get("scene")
                 if isinstance(persisted_scene, dict):
                     return ScenePackage.from_dict(persisted_scene)
-                self._record_scene(store, meta_key, latest, scene, event["event_id"])
+                scene_history.record_scene(store, meta_key, latest, scene, event["event_id"])
             return scene
 
     def resolve_order(self, request: Mapping[str, Any]) -> OrderResolution:
@@ -1253,7 +952,7 @@ class WorldSceneService:
                 scene = self._dialogue.reaction(
                     served.order, result, served.event_id, store.current_tick,
                     self._engine(store, self.provider_factory()),
-                    scene_id=resolution.scene.scene_id, event_topic=served.topic,
+                    scene_id=resolution.scene.scene_id, event_topic=served.topic, shift_phase=served.shift_phase,
                     personal_stake=f"{topic}仍影响{served.order.customer_id}今晚的选择" if daily else None,
                     unresolved_question=f"{topic}接下来会怎样" if daily else None,
                 )
@@ -1285,176 +984,8 @@ class WorldSceneService:
             return updated
 
     def ack_scene(self, request: Mapping[str, Any]) -> None:
-        scene_id = str(request["scene_id"])
         with self._lock, WorldStore(self.db_path) as store:
-            issued = store.get_meta(f"bridge_scene:{scene_id}")
-            ambient = issued == "ambient"
-            if ambient:
-                event_id = 0
-            else:
-                try:
-                    event_id = int(issued or "")
-                except ValueError:
-                    raise KeyError("scene_id was not issued by the bridge") from None
-                if store.get_event(event_id) is None:
-                    raise KeyError("scene_id was not issued by the bridge")
-            scene_payload = store.get_meta(f"bridge_scene_payload:{scene_id}")
-            if scene_payload is None:
-                raise KeyError("scene payload was not issued by the bridge")
-            scene = ScenePackage.from_dict(json.loads(scene_payload))
-            expected_outcome = (
-                "order_started" if scene.order is not None else "continued_in_bar"
-            )
-            if request["outcome"] != expected_outcome:
-                raise BridgeError(
-                    409,
-                    "scene_outcome_mismatch",
-                    "scene acknowledgement did not match its interaction",
-                )
-            ack_key = f"bridge_ack:{scene_id}"
-            request_key = f"bridge_ack_request:{request['request_id']}"
-            request_json = json.dumps(
-                dict(request), separators=(",", ":"), sort_keys=True
-            )
-            story_reference_json = store.get_meta(
-                f"story_scene_node:{scene_id}"
-            )
-            with store.transaction():
-                prior_request = store.get_meta(request_key)
-                if prior_request is not None and prior_request != request_json:
-                    raise BridgeError(
-                        409,
-                        "request_id_conflict",
-                        "request_id was already used with different content",
-                    )
-                if store.get_meta(ack_key) is not None:
-                    store.set_meta(request_key, request_json)
-                    return
-                if story_reference_json is not None:
-                    story_reference = json.loads(story_reference_json)
-                    if not isinstance(story_reference, Mapping):
-                        raise ValueError("story scene reference was invalid")
-                    day_index = int(story_reference["day_index"])
-                    node_id = str(story_reference["node_id"])
-                    graph_record = store.get_daily_story_graph(
-                        day_index, self._story_graph_version()
-                    )
-                    if graph_record is None or not isinstance(
-                        graph_record["graph"], Mapping
-                    ):
-                        raise ValueError("daily story graph was missing during ack")
-                    graph = DailyStoryGraph.from_dict(graph_record["graph"])
-                    node = graph.node(node_id)
-                    if node.kind is StoryNodeKind.RESULT_DIALOGUE:
-                        merge = graph.node(str(node.next_node_id))
-                        store.advance_daily_story_cursor(
-                            day_index,
-                            self._story_graph_version(),
-                            node_id,
-                            merge.next_node_id,
-                        )
-                        next_node_id = merge.next_node_id or ""
-                        if next_node_id.endswith("customer_3_arrival"):
-                            store.set_meta(
-                                f"break_pending_day_{day_index}",
-                                "1",
-                            )
-                    elif node.kind is StoryNodeKind.INTERLUDE:
-                        store.advance_daily_story_cursor(
-                            day_index,
-                            self._story_graph_version(),
-                            node_id,
-                            node.next_node_id,
-                        )
-                if scene_id.startswith("settlement_day_"):
-                    try:
-                        completed_day = int(scene_id.removeprefix("settlement_day_"))
-                    except ValueError:
-                        raise ValueError("settlement scene day was invalid") from None
-                    current_day = int(store.get_meta("current_story_day", "1") or 1)
-                    if completed_day != current_day:
-                        # A room transition can destroy the GameMaker bridge
-                        # immediately after the settlement text.  On the next
-                        # prepare request the completed cursor is recovered
-                        # and current_story_day is advanced before this stale
-                        # acknowledgement arrives.  Treat that exact
-                        # already-completed settlement as idempotent success;
-                        # unrelated day mismatches remain hard failures.
-                        recovered_day = int(
-                            store.get_meta("last_completed_story_day", "0") or 0
-                        )
-                        if (
-                            completed_day + 1 == current_day
-                            and recovered_day == completed_day
-                        ):
-                            ack_event_id = store.append_event(
-                                store.current_tick,
-                                "player_scene_ack",
-                                None,
-                                payload={
-                                    "scene_id": scene_id,
-                                    "client_session_id": request["client_session_id"],
-                                    "outcome": request["outcome"],
-                                    "recovered": True,
-                                },
-                            )
-                            store.set_meta(ack_key, ack_event_id)
-                            store.set_meta(request_key, request_json)
-                            return
-                        raise BridgeError(
-                            409,
-                            "story_day_mismatch",
-                            "the settlement did not match the current story day",
-                        )
-                    self._commit_settlement(store, completed_day)
-                if scene_id.startswith("break_day_"):
-                    try:
-                        break_day = int(scene_id.removeprefix("break_day_"))
-                    except ValueError:
-                        raise ValueError("break scene day was invalid") from None
-                    store.set_meta(f"break_pending_day_{break_day}", "0")
-                if scene_id.startswith("music_selection_day_"):
-                    try:
-                        music_day = int(scene_id.removeprefix("music_selection_day_"))
-                    except ValueError:
-                        raise ValueError("music selection day was invalid") from None
-                    store.set_meta(f"music_selected_day_{music_day}", "1")
-                if not ambient:
-                    self._remember_generated_dialogue(store, scene, event_id)
-                transcript_lines = [
-                    {
-                        "line_id": line.line_id,
-                        "speaker_id": line.speaker_id or "",
-                        "text": line.text,
-                    }
-                    for line in scene.lines
-                ]
-                story_day = self._story_day_for_scene(scene_id)
-                self._persist_dialogue_transcript(
-                    store,
-                    story_day=story_day,
-                    scene_id=scene_id,
-                    lines=transcript_lines,
-                )
-                emit_dialogue_transcript(story_day, scene_id, transcript_lines)
-                ack_event_id = store.append_event(
-                    store.current_tick,
-                    "player_scene_ack",
-                    None,
-                    payload={
-                        "scene_id": scene_id,
-                        "client_session_id": request["client_session_id"],
-                        "outcome": request["outcome"],
-                        **(
-                            {"music_source": str(request["music_source"])}
-                            if scene_id.startswith("music_selection_day_")
-                            and request.get("music_source") is not None
-                            else {}
-                        ),
-                    },
-                )
-                store.set_meta(ack_key, ack_event_id)
-                store.set_meta(request_key, request_json)
+            shift_flow.acknowledge(store, request, self._story_graph_version())
 
     def complete_paired_save(
         self, world_day: int, last_completed_story_day: int
@@ -1465,4 +996,4 @@ class WorldSceneService:
             current_day = int(store.get_meta("current_story_day", "1") or 1)
             completed_day = int(store.get_meta("last_completed_story_day", "0") or 0)
             if current_day == world_day and completed_day == last_completed_story_day:
-                self._release_legacy_save_gate(store)
+                shift_flow.release_legacy_save_gate(store)

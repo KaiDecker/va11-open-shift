@@ -19,7 +19,12 @@ from .drinks import ServiceCategory
 # gates instead of letting an old customer node bypass the vanilla flow.
 DAILY_STORY_GRAPH_VERSION = "stage_21_event_flow_v6"
 MAX_DAILY_CUSTOMERS = 3
+BREAK_BEFORE_CUSTOMER = 3
 _RESOURCE_ID = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def customer_phase(number: int) -> str:
+    return "first_half" if number < BREAK_BEFORE_CUSTOMER else "second_half"
 
 
 class StoryNodeKind(str, Enum):
@@ -295,12 +300,20 @@ class DailyStoryGraph:
                 return node
         raise ValueError("daily story cursor referenced a missing node")
 
+    @property
+    def arrival_ids(self) -> tuple[str, ...]:
+        return tuple(node.node_id for node in self.nodes if node.kind is StoryNodeKind.ARRIVAL_ORDER)
+
+    @property
+    def break_arrival_id(self) -> str | None:
+        ids = self.arrival_ids
+        return ids[BREAK_BEFORE_CUSTOMER - 1] if len(ids) >= BREAK_BEFORE_CUSTOMER else None
+
     def source_event_id(self, arrival: StoryGraphNode) -> int:
-        arrivals = (node for node in self.nodes if node.kind is StoryNodeKind.ARRIVAL_ORDER)
-        for node, event_id in zip(arrivals, self.source_event_ids, strict=True):
-            if node.node_id == arrival.node_id:
-                return event_id
-        raise ValueError("daily story arrival did not have a source event")
+        return self.source_event_ids[self.arrival_ids.index(arrival.node_id)]
+
+    def shift_phase(self, arrival: StoryGraphNode) -> str:
+        return customer_phase(self.arrival_ids.index(arrival.node_id) + 1)
 
     def to_dict(self) -> dict[str, Any]:
         return {

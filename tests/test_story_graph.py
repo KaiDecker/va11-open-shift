@@ -17,10 +17,11 @@ from open_shift.dialogue import (
     DialogueTurnContext,
     PlayerDialogueTurnContext,
 )
-from open_shift.bridge import BridgeError, SceneLine, ScenePackage
+from open_shift.bridge import BridgeError, OrderResolution, SceneLine, ScenePackage
 from open_shift.byok import BYOKTransportError
 from open_shift.drinks import AlcoholRequirement, DRINK_RECIPES, DrinkOrder, ServiceCategory, ServiceResult
 from open_shift.models import DecisionContext, Memory, AgentState
+from open_shift.paired_saves import PairedSaveManager
 from open_shift.providers import MockProvider
 from open_shift.scenario import create_demo_world
 from open_shift.store import WorldStore
@@ -649,6 +650,147 @@ class DailyStoryGraphTests(unittest.TestCase):
             )
             self.assertIn("我先走了", result.scene.lines[-1].text)
             self.assertNotIn("安排", "".join(line.text for line in result.scene.lines))
+
+    def _start_shift(self, service: WorldSceneService) -> None:
+        self._ack_opening_gates(service, "entrance")
+        self._ack_opening_gates(service, "pre-opening")
+
+    def _serve_customer(
+        self, service: WorldSceneService, key: str, *, wrong: bool = False,
+    ) -> tuple[DrinkOrder, OrderResolution]:
+        scene = service.open_scene({"request_id": f"open-{key}"})
+        self.assertIsNotNone(scene.order)
+        service.ack_scene(self._ack(scene.scene_id, f"start-{key}", "order_started"))
+        drink = self._exact_drink(scene.order.requested_drink_id)
+        if wrong:
+            drink.update(adelhyde=1, bronson_extract=0, powdered_delta=0, flanergide=0, karmotrine=0)
+        result = service.resolve_order({
+            "request_id": f"serve-{key}", "order_id": scene.order.order_id,
+            "scene_id": scene.scene_id, "drink": drink,
+        })
+        service.ack_scene(self._ack(result.scene.scene_id, f"leave-{key}", "continued_in_bar"))
+        return scene.order, result
+
+    def test_prefetch_leaves_dialogue_until_the_actual_half_of_the_shift(self) -> None:
+        event_days = []
+
+        class EventProvider(RecordingProvider):
+            def generate_world_event_candidates(self, day, context):
+                event_days.append(day)
+                return (PublicWorldEvent(
+                    "prefetched_transit", "city", "developing", "夜班电车改道",
+                    "旧城区的施工让末班车绕行。", ("alma", "stella"),
+                ),)
+
+        with tempfile.TemporaryDirectory() as root:
+            provider = EventProvider()
+            service = WorldSceneService(
+                Path(root) / "world.sqlite3", daily_story_mode=True, prefetch_days=1,
+                provider_factory=lambda: provider,
+            )
+            service.prepare_story_day({})
+            service.wait_for_background_generation(5)
+            self.assertEqual(event_days, [2])
+            self.assertEqual((provider.dialogue_calls, provider.player_calls), (0, 0))
+            with WorldStore(service.db_path) as store:
+                self.assertEqual(store.get_daily_story_graph(2, DAILY_STORY_GRAPH_VERSION)["status"], "ready")
+            self._start_shift(service)
+            for number in range(1, 4):
+                if number == 3:
+                    pause = service.open_scene({"request_id": "pause"})
+                    self.assertEqual(pause.scene_id, "break_day_1")
+                    service.ack_scene(self._ack(pause.scene_id, "resume", "continued_in_bar"))
+                provider.dialogue_contexts.clear()
+                provider.player_contexts.clear()
+                self._serve_customer(service, str(number))
+                for contexts in (provider.dialogue_contexts, provider.player_contexts):
+                    self.assertTrue(contexts)
+                    for context in contexts:
+                        direction = context.scene_direction
+                        self.assertEqual(direction.shift_phase, "first_half" if number < 3 else "second_half")
+                        if number == 3:
+                            self.assertEqual(direction.music_policy, "reuse_playlist_after_break")
+                            self.assertEqual(direction.break_save, "resume_after_native_save")
+
+    def test_break_save_restores_first_two_drinks_and_allows_a_different_final_drink(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            saves = PairedSaveManager(path, Path(root) / "native", Path(root) / "paired")
+            native = saves.native_save_path(1)
+            native.parent.mkdir()
+            native.write_text("break", encoding="utf-8")
+
+            def resume():
+                service = WorldSceneService(path, daily_story_mode=True, experience_mode="local")
+                self.assertEqual(service.prepare_story_day({})["world_day"], 1)
+                return service
+
+            service = resume()
+            self._start_shift(service)
+            income = sum(self._serve_customer(service, str(i))[1].income_delta for i in (1, 2))
+            self.assertGreater(income, 0)
+            for attempt in ("first", "restored"):
+                pause = service.open_scene({"request_id": f"pause-{attempt}"})
+                self.assertEqual(pause.scene_id, "break_day_1")
+                if attempt == "first":
+                    # GameMaker saves before acknowledging the break.
+                    saves.save_slot(1)
+                service.ack_scene(self._ack(pause.scene_id, f"resume-{attempt}", "continued_in_bar"))
+                order, result = self._serve_customer(service, attempt, wrong=attempt == "first")
+                if attempt == "first":
+                    first_order = order
+                    self.assertEqual(result.result.category, ServiceCategory.WRONG)
+                    self.assertEqual(result.income_delta, 0)
+                else:
+                    self.assertEqual(order, first_order)
+                    self.assertGreater(result.income_delta, 0)
+                for stage in ("closing", "settlement"):
+                    scene = service.open_scene({"request_id": f"{stage}-{attempt}"})
+                    self.assertEqual(scene.scene_id, f"{stage}_day_1")
+                    service.ack_scene(self._ack(scene.scene_id, f"ack-{stage}-{attempt}", "continued_in_bar"))
+                with WorldStore(path) as store:
+                    self.assertEqual(store.event_counts()["drink_served"], 3)
+                    self.assertEqual(store.event_counts()["player_shift_completed"], 1)
+                    self.assertEqual(int(store.get_meta("player_shift_income_day_1")), income + result.income_delta)
+                if attempt == "first":
+                    saves.restore_slot(1)
+                    service = resume()
+                    with WorldStore(path) as store:
+                        self.assertEqual(int(store.get_meta("player_shift_income")), income)
+                        self.assertEqual(store.event_counts()["drink_served"], 2)
+
+    def test_late_reaction_keeps_the_acknowledged_fallback_on_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            service = WorldSceneService(path, daily_story_mode=True, provider_factory=RecordingProvider)
+            retry = WorldSceneService(path, daily_story_mode=True, provider_factory=RecordingProvider)
+            service.prepare_story_day({})
+            self._start_shift(service)
+            arrival = service.open_scene({"request_id": "arrival"})
+            service.ack_scene(self._ack(arrival.scene_id, "ack", "order_started"))
+            request = {
+                "request_id": "serve", "scene_id": arrival.scene_id, "order_id": arrival.order.order_id,
+                "drink": self._exact_drink(arrival.order.requested_drink_id),
+            }
+            reaction = service._dialogue.reaction
+            seen = []
+            generated = []
+
+            def delayed_reaction(*args, **kwargs):
+                result = retry.resolve_order(dict(request, request_id="retry"))
+                seen.append(result)
+                retry.ack_scene(self._ack(result.scene.scene_id, "shown", "continued_in_bar"))
+                generated.append(reaction(*args, **kwargs))
+                return generated[0]
+
+            with patch.object(scene_dialogue.SceneDialogue, "reaction", side_effect=delayed_reaction):
+                response = service.resolve_order(request)
+            self.assertNotEqual(generated[0], response.scene)
+            self.assertEqual(seen, [response])
+            self.assertEqual(retry.resolve_order(request), response)
+            with WorldStore(path) as store:
+                self.assertEqual(store.event_counts()["drink_served"], 1)
+                self.assertEqual(int(store.get_meta("player_shift_income")), response.income_delta)
 
     def test_on_demand_mode_generates_only_reached_scene_and_result(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
