@@ -71,6 +71,17 @@ class WorldStoreTests(unittest.TestCase):
                 self.assertEqual(restored.money, 10)
                 self.assertEqual(store.list_events(), [])
 
+    def test_memory_retrieval_respects_empty_budgets(self) -> None:
+        with tempfile.TemporaryDirectory() as root, WorldStore(Path(root) / "world.sqlite3") as store:
+            store.add_agent(AgentState("a", "A", "home", 10, 0.2, "ok", 60))
+            event = store.append_event(1, "private_fact", "a")
+            store.append_memory("a", event, 1.0, "private note", ["home"])
+            for bounds in ({"limit": 0}, {"character_budget": 0}, {"limit": -1}, {"character_budget": -1}):
+                with self.subTest(**bounds):
+                    self.assertEqual(store.retrieve_memories("a", 1, **bounds), [])
+            result = store.retrieve_memories("a", 1, limit=1, character_budget=4)
+            self.assertEqual([m.summary for m in result], ["priv"])
+
     def test_memory_cognition_fields_are_persistent_and_idempotent(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "world.sqlite3"

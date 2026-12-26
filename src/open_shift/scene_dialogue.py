@@ -477,8 +477,11 @@ def _exchange(
     *,
     result: ServiceResult | None = None,
     prefix: str = "dialogue",
+    private_hint: str = "",
 ) -> tuple[SceneLine, ...]:
     """Alternate customer and Jill. A literal turn is a rule-owned order."""
+    # Only the speaker sees their recollections. Directions and the transcript are shared.
+    speaker_premise = f"{premise} 角色记得：{private_hint}。"[:220] if private_hint else premise
     lines: list[SceneLine] = []
     transcript: list[DialogueUtterance] = []
     for index, turn in enumerate(turns):
@@ -496,7 +499,7 @@ def _exchange(
             ).text
         else:
             customer = DialogueTurnContext(
-                scene_id, index, len(turns), premise, speaker, participants, tuple(transcript), result, turn,
+                scene_id, index, len(turns), speaker_premise, speaker, participants, tuple(transcript), result, turn,
             )
             draft = provider.generate_dialogue_line(customer)
             line = validate_dialogue_output(
@@ -631,13 +634,10 @@ class SceneDialogue:
         personal_stake = perspective.personal_stake
         unresolved_question = perspective.unresolved_question
         customer_decision_context = engine.context_for_agent(current_tick, customer)
-        memory_hint = dialogue_memory_hint(customer_decision_context)
         premise = (
             f"营业中的事件：{event_topic} "
             f"个人利害：{personal_stake}。"
         )
-        if memory_hint:
-            premise += f" 角色记得：{memory_hint}。"
         premise = premise[:220]
         unresolved_threads = (unresolved_question, "顾客还没有说出下一步打算")
         direction = scene_direction(
@@ -656,6 +656,7 @@ class SceneDialogue:
                 order.display_text,
                 replace(direction, beat="点单打断事件后，Jill 简短确认并留下稍后继续谈的钩子"),
             ),
+            private_hint=dialogue_memory_hint(customer_decision_context),
         )
         generated = ScenePackage(scene_id, lines, order=order)
         validate_dialogue_scene_flow(
@@ -719,9 +720,6 @@ class SceneDialogue:
         customer_decision_context = engine.context_for_agent(
             current_tick, order.customer_id
         )
-        memory_hint = dialogue_memory_hint(customer_decision_context)
-        if memory_hint:
-            premise += f" 角色记得：{memory_hint}。"
         premise = premise[:220]
         direction = scene_direction(
             "service_reaction", "短暂确认出杯事实，然后回到人物正在处理的事件", premise,
@@ -737,6 +735,7 @@ class SceneDialogue:
                 replace(direction, beat="回到事件的未解决问题，留下继续营业时可以再谈的具体钩子"),
             ),
             result=result,
+            private_hint=dialogue_memory_hint(customer_decision_context),
         )
         goodbye = SceneLine(
             "dialogue_4", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral",

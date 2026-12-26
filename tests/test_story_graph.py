@@ -16,6 +16,8 @@ from open_shift.dialogue import (
     DialogueLineDraft,
     DialogueTurnContext,
     PlayerDialogueTurnContext,
+    dialogue_observation,
+    player_dialogue_observation,
 )
 from open_shift.bridge import BridgeError, OrderResolution, SceneLine, ScenePackage
 from open_shift.byok import BYOKTransportError
@@ -670,6 +672,36 @@ class DailyStoryGraphTests(unittest.TestCase):
         })
         service.ack_scene(self._ack(result.scene.scene_id, f"leave-{key}", "continued_in_bar"))
         return scene.order, result
+
+    def test_shift_keeps_unspoken_memories_out_of_jills_turns(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            provider = RecordingProvider()
+            service = WorldSceneService(path, daily_story_mode=True, provider_factory=lambda: provider)
+            graph = service.prepare_daily_story_skeleton(1)
+            customer = graph.node(graph.entry_node_id).customer_id
+            self._start_shift(service)
+            provider.dialogue_contexts.clear()
+            provider.player_contexts.clear()
+            marker = "Q9Z"
+            with WorldStore(path) as store:
+                source = store.append_event(store.current_tick, "private_fact", customer)
+                store.append_memory(customer, source, 1.0, marker, ["va11_hall_a", "unresolved"])
+
+            self._serve_customer(service, "private")
+            for reaction in (False, True):
+                with self.subTest(reaction=reaction):
+                    speakers = [c for c in provider.dialogue_contexts if (c.service_result is not None) == reaction]
+                    players = [c for c in provider.player_contexts if (c.service_result is not None) == reaction]
+                    self.assertTrue(speakers and players)
+                    for context in speakers:
+                        memories = dialogue_observation(context)["private_relevant_memories"]
+                        self.assertIn(marker, [item["summary"] for item in memories])
+                    for context in players:
+                        # Check the complete outgoing observation, including premise and direction.
+                        observation = player_dialogue_observation(context)
+                        self.assertFalse(marker in json.dumps(observation), "Jill received an unspoken private memory")
+                        self.assertNotIn("角色记得", context.premise)
 
     def test_prefetch_leaves_dialogue_until_the_actual_half_of_the_shift(self) -> None:
         event_days = []

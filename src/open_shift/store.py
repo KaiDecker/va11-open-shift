@@ -1188,6 +1188,8 @@ class WorldStore:
     ) -> list[Memory]:
         """Return a deterministic, private and bounded memory context."""
 
+        if limit <= 0 or character_budget <= 0:
+            return []
         wanted = set(tags)
         rows = self._conn.execute(
             """
