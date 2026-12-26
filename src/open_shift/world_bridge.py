@@ -35,7 +35,7 @@ from .drinks import (
 from .engine import SimulationEngine
 from .models import DAY_MINUTES
 from .narrative import NarrativePerspective as NarrativePerspective
-from .order_service import commit_order, publish_reaction
+from .order_service import commit_order, publish_reaction, visit_order
 from .providers import ModelProvider, MockProvider
 from .scenario import create_demo_world
 from .store import WorldStore, story_day_for_scene
@@ -676,9 +676,15 @@ class WorldSceneService:
         return None
 
     def _arrival_scene(
-        self, store: WorldStore, day: int, event_id: int, draft: ScenePackage, shift_phase: str,
+        self, store: WorldStore, graph: DailyStoryGraph, node: StoryGraphNode, event_id: int,
     ) -> ScenePackage:
         """Only the selected arrival may request fresh provider dialogue."""
+        day = graph.day_index
+        draft = node.scene
+        assert draft is not None
+        order, reminder = visit_order(store, graph, node)
+        if reminder and self.experience_mode == "agent":
+            order = replace(order, display_text=reminder + order.display_text)
         event = story_sources.with_public_context(
             self._find_event(store, event_id), story_sources.public_event_for_day(store, day)
         )
@@ -687,7 +693,8 @@ class WorldSceneService:
             engine = None if self.experience_mode == "local" else self._engine(store, self.provider_factory())
             generated = self._dialogue.arrival(
                 event, names, store.current_tick, engine,
-                scene_id=draft.scene_id, order=draft.order, shift_phase=shift_phase,
+                scene_id=draft.scene_id, order=order, shift_phase=graph.shift_phase(node),
+                reminder=reminder,
                 validation_fallback_reporter=lambda reason: self._record_scene_validation_fallback(
                     store, scene_id=draft.scene_id, source_event_id=event_id, story_day=day, reason=reason,
                 ),
@@ -702,7 +709,7 @@ class WorldSceneService:
                  "story_day": day, "scene_id": draft.scene_id},
             )
             generated = scene_dialogue.fallback_scene(
-                event, names, store.current_tick, scene_id=draft.scene_id, order=draft.order,
+                event, names, store.current_tick, scene_id=draft.scene_id, order=order,
             )
         if generated.order is None or draft.order is None:
             raise ValueError("generated arrival did not contain an order")
@@ -722,7 +729,7 @@ class WorldSceneService:
             event_id = graph.source_event_id(node)
             if cached is not None:
                 return ScenePackage.from_dict(json.loads(cached)), event_id
-            scene = self._arrival_scene(store, graph.day_index, event_id, draft, graph.shift_phase(node))
+            scene = self._arrival_scene(store, graph, node, event_id)
             store.set_meta_record(key, **scene.to_dict())
             return scene, event_id
 

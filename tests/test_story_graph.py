@@ -361,13 +361,13 @@ class DailyStoryGraphTests(unittest.TestCase):
         service.ack_scene(self._ack(scene.scene_id, f"ack-{expected_id}", "continued_in_bar"))
         return scene
 
-    def _start_shift(self, service: WorldSceneService) -> None:
-        self._continue_scene(service, "opening_day_1")
-        doorbell = self._continue_scene(service, "doorbell_day_1")
+    def _start_shift(self, service: WorldSceneService, day: int = 1) -> None:
+        self._continue_scene(service, f"opening_day_{day}")
+        doorbell = self._continue_scene(service, f"doorbell_day_{day}")
         self.assertTrue(all(line.speaker_id is None for line in doorbell.lines))
         suffix = "_local" if service.experience_mode == "local" else ""
-        self._continue_scene(service, f"pre_opening_day_1{suffix}")
-        self._continue_scene(service, "music_selection_day_1")
+        self._continue_scene(service, f"pre_opening_day_{day}{suffix}")
+        self._continue_scene(service, f"music_selection_day_{day}")
 
     def _start_order(self, service: WorldSceneService, key: str) -> ScenePackage:
         scene = self._open(service, key)
@@ -748,12 +748,62 @@ class DailyStoryGraphTests(unittest.TestCase):
                     self.assertEqual(store.event_counts()["drink_served"], 3)
                     self.assertEqual(store.event_counts()["player_shift_completed"], 1)
                     self.assertEqual(int(store.get_meta("player_shift_income_day_1")), income + result.income_delta)
+                # Visiting again must reflect the outcome in this save, even when the
+                # alternate timeline has already generated and displayed its order.
+                self._start_shift(service, day=2)
+                self._serve_customer(service, "day-two-first")
+                returning = self._open(service, "day-two-return")
+                self.assertEqual(returning.order.customer_id, order.customer_id)
+                self.assertEqual(returning.order.requested_drink_id == order.requested_drink_id, attempt == "first")
+                self.assertEqual("上次没喝成" in returning.lines[0].text, attempt == "first")
                 if attempt == "first":
                     saves.restore_slot(1)
                     service = resume()
                     with WorldStore(path) as store:
                         self.assertEqual(int(store.get_meta("player_shift_income")), income)
                         self.assertEqual(store.event_counts()["drink_served"], 2)
+
+    def test_return_order_uses_settled_drinks_even_if_tomorrow_is_prefetched(self) -> None:
+        for mode in ("local", "agent"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "world.sqlite3"
+
+                def reopen():
+                    return WorldSceneService(
+                        path, daily_story_mode=True, experience_mode=mode,
+                        provider_factory=RecordingProvider, prefetch_days=1,
+                    )
+
+                service = reopen()
+                service.prepare_story_day({})
+                service.wait_for_background_generation(5)
+                self._start_shift(service)
+                self._serve_customer(service, "first")
+                missed, result = self._serve_customer(service, "second", wrong=True)
+                self.assertEqual(result.result.category, ServiceCategory.WRONG)
+                self._continue_scene(service, "break_day_1")
+                self._serve_customer(service, "third")
+                self._continue_scene(service, "closing_day_1")
+                self._continue_scene(service, "settlement_day_1")
+
+                service = reopen()
+                self.assertEqual(service.prepare_story_day({})["world_day"], 2)
+                service.wait_for_background_generation(5)
+                self._start_shift(service, day=2)
+                retry = self._open(service, "retry")
+                self.assertEqual(retry.order.customer_id, missed.customer_id)
+                self.assertEqual(retry.order.requested_drink_id, missed.requested_drink_id)
+                self.assertNotEqual(retry.order.order_id, missed.order_id)
+                self.assertIn("上次", "".join(line.text for line in retry.lines))
+                self.assertEqual(self._open(reopen(), "reopened"), retry)
+                service.ack_scene(self._ack(retry.scene_id, "start-retry", "order_started"))
+                request = self._order_request(retry, "retry")
+                served = service.resolve_order(request)
+                self.assertEqual(served.result.category, ServiceCategory.EXACT)
+                self.assertEqual(reopen().resolve_order(request), served)
+                with WorldStore(path) as store:
+                    self.assertEqual(store.event_counts()["drink_served"], 4)
+                    self.assertEqual(int(store.get_meta("player_shift_income")), served.income_delta)
 
     def test_late_reaction_keeps_the_acknowledged_fallback_on_retry(self) -> None:
         with tempfile.TemporaryDirectory() as root:

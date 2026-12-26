@@ -600,12 +600,13 @@ class SceneDialogue:
         order: DrinkOrder | None = None,
         scene_id: str | None = None,
         shift_phase: str = "first_half",
+        reminder: str = "",
         validation_fallback_reporter: Callable[[str], None] | None = None,
     ) -> ScenePackage:
         if self.experience_mode == "local":
             event_id = int(event["event_id"])
             customer = narrative.customer(narrative.participants(event))
-            return local_dialogue.arrival(order or order_for_customer(customer, event_id), scene_id)
+            return local_dialogue.arrival(order or order_for_customer(customer, event_id), scene_id, reminder=reminder)
         dialogue = _dialogue_provider(engine.provider if engine else None)
         if engine is None or dialogue is None:
             perspective = narrative.perspective_for_event(event, display_names, current_tick)

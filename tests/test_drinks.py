@@ -7,6 +7,8 @@ from open_shift.drinks import (
     DRINK_RECIPES,
     DrinkSubmission,
     ServiceCategory,
+    VisitPreference,
+    daily_order_for_customer,
     classify_drink,
     evaluate_service,
     order_for_customer,
@@ -25,6 +27,24 @@ def submission(
 
 
 class DrinkRuleTests(unittest.TestCase):
+    def test_return_preferences_retry_once_and_respect_the_available_tastes(self) -> None:
+        wrong = ("btini", "wrong")
+        for history, taken, expected in (
+            ((), set(), "btouch"),
+            ((wrong,), set(), "btini"),
+            ((wrong, wrong), set(), "btouch"),
+            ((wrong,), {"sweet"}, "btouch"),
+            ((("btouch", "exact"),), set(), "cvelvet"),
+            ((("btouch", "acceptable"),), set(), "cvelvet"),
+            ((("btouch", "special"),), set(), "cvelvet"),
+            ((("btouch", "exact"),), {"sweet", "bubbly"}, "btouch"),
+        ):
+            with self.subTest(history=history, taken=taken):
+                preference = VisitPreference.from_services(history)
+                order = daily_order_for_customer("alma", 1, 2, taken, preference)
+                self.assertEqual(order.requested_drink_id, expected)
+                self.assertEqual(bool(preference.reminder(order)), wrong in history)
+
     def test_original_recipe_is_classified_from_raw_mixer_state(self) -> None:
         drink = classify_drink(
             submission((6, 0, 3, 0, 1), aged=True, preparation="mixed")

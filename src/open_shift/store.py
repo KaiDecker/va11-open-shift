@@ -182,6 +182,9 @@ class WorldStore:
                 CREATE INDEX IF NOT EXISTS idx_events_type
                 ON events(event_type, event_id);
 
+                CREATE INDEX IF NOT EXISTS idx_served_customer
+                ON events(actor_id, event_id) WHERE event_type = 'drink_served';
+
                 CREATE INDEX IF NOT EXISTS idx_transcript_scene
                 ON events(json_extract(payload_json, '$.scene_id'))
                 WHERE event_type = 'dialogue_transcript';
@@ -753,6 +756,34 @@ class WorldStore:
             )
             if cursor.rowcount != 1:
                 raise ValueError("daily story cursor did not match the expected node")
+
+    def recent_services(self, customer: str, through_day: int) -> tuple[tuple[str, str], ...]:
+        """Return at most two real requests and outcomes, newest first, across dialogue modes."""
+        rows = self._conn.execute(
+            """
+            SELECT json_extract(e.payload_json, '$.order.requested_drink_id'), b.category
+            FROM events AS e
+            JOIN story_branch_commits AS b ON b.service_event_id = e.event_id
+            JOIN daily_story_progress AS p USING (day_index, generation_version)
+            WHERE e.event_type = 'drink_served' AND e.actor_id = ?
+              AND b.day_index <= ? AND p.status = 'completed'
+            ORDER BY e.event_id DESC LIMIT 2
+            """,
+            (customer, through_day),
+        )
+        return tuple((row[0], row[1]) for row in rows)
+
+    def served_flavors(self, day: int) -> set[str]:
+        """Keep the tastes already requested on this shift, including after a mode switch."""
+        rows = self._conn.execute(
+            """
+            SELECT json_extract(e.payload_json, '$.order.preference_tags[0]')
+            FROM story_branch_commits AS b JOIN events AS e ON e.event_id = b.service_event_id
+            WHERE b.day_index = ?
+            """,
+            (day,),
+        )
+        return {row[0] for row in rows if row[0]}
 
     def get_story_branch_commit(self, order_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(

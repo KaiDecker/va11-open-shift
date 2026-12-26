@@ -131,7 +131,7 @@ def _request_text(order: DrinkOrder) -> str:
     return f"{request}，{_ALCOHOL[order.alcohol_requirement]}"
 
 
-def arrival(order: DrinkOrder, scene_id: str | None) -> ScenePackage:
+def arrival(order: DrinkOrder, scene_id: str | None, *, reminder: str = "") -> ScenePackage:
     exchange = _exchange(order, scene_id)
     customer = order.customer_id
     order = replace(
@@ -143,7 +143,7 @@ def arrival(order: DrinkOrder, scene_id: str | None) -> ScenePackage:
         scene_id or f"local_order_{order.order_id}",
         (
             SceneLine("local_order_1", customer, SPEAKER_PORTRAITS[customer], "neutral",
-                      exchange.aside + order.display_text),
+                      exchange.aside + reminder + order.display_text),
             SceneLine("local_order_2", "jill", None, "neutral", exchange.reply),
         ),
         order=order,

@@ -582,15 +582,44 @@ def _profile_order(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class VisitPreference:
+    """A guest can retry an unmet request once, then looks for a different taste."""
+
+    last_drink: str = ""
+    missed: bool = False
+    retry: bool = False
+
+    @classmethod
+    def from_services(cls, recent: tuple[tuple[str, str], ...]) -> VisitPreference:
+        if not recent:
+            return cls()
+        drink, category = recent[0]
+        missed = category == ServiceCategory.WRONG.value
+        already_retried = len(recent) > 1 and recent[1] == recent[0]
+        return cls(drink, missed, missed and not already_retried)
+
+    def prefers(self, drink_id: str) -> bool:
+        if self.retry:
+            return drink_id == self.last_drink
+        return drink_id != self.last_drink
+
+    def reminder(self, choice: DrinkOrder) -> str:
+        if not self.missed:
+            return ""
+        if choice.requested_drink_id == self.last_drink:
+            return "上次没喝成，今天再试试。"
+        return "上次那杯不太合口，今天换个口味。"
+
+
 def daily_order_for_customer(
-    customer_id: str, event_id: int, day: int, used_flavors: set[str]
+    customer_id: str, event_id: int, day: int, used_flavors: set[str],
+    preference: VisitPreference = VisitPreference(),
 ) -> DrinkOrder:
-    """Pick a new taste when possible, even if several days reuse one event."""
+    """Respect the shift's taste variety, then the guest's preference, then the daily rotation."""
     profiles = _ORDER_PROFILES[customer_id]
     start = (day - 1) % len(profiles)
     choices = profiles[start:] + profiles[:start]
-    profile = next(
-        (p for p in choices if p.preference_tags[0] not in used_flavors),
-        choices[0],
-    )
+    available = [p for p in choices if p.preference_tags[0] not in used_flavors] or choices
+    profile = next((p for p in available if preference.prefers(p.drink_id)), available[0])
     return _profile_order(customer_id, event_id, profile, day - 1)

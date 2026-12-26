@@ -8,7 +8,10 @@ from typing import Any, Mapping
 
 from . import scene_history
 from .bridge import BridgeError, OrderResolution, ScenePackage
-from .drinks import DrinkOrder, DrinkSubmission, ServiceResult, evaluate_service, service_income
+from .drinks import (
+    DrinkOrder, DrinkSubmission, ServiceResult, VisitPreference, daily_order_for_customer,
+    evaluate_service, service_income,
+)
 from .scene_dialogue import SceneDialogue
 from .store import WorldStore
 from .story_graph import DailyStoryGraph, StoryGraphNode, StoryNodeKind
@@ -42,6 +45,41 @@ class _DailyOrder:
         store.advance_daily_story_cursor(day, version, self.arrival.node_id, target.node_id)
         store.set_meta("player_shift_income", int(store.get_meta("player_shift_income", "0") or 0) + income)
         store.set_meta_record(f"story_scene_node:{target.scene.scene_id}", day_index=day, node_id=target.node_id)
+
+
+def visit_order(
+    store: WorldStore, graph: DailyStoryGraph, arrival: StoryGraphNode,
+) -> tuple[DrinkOrder, str]:
+    """Decide only when a guest arrives. Tomorrow's graph can predate tonight's last drink."""
+    if arrival.scene is None or arrival.scene.order is None:
+        raise ValueError("arrival has no order")
+    draft = arrival.scene.order
+    through = min(graph.day_index - 1, int(store.get_meta("last_completed_story_day", "0") or 0))
+    if through < 1:
+        return draft, ""
+
+    # Reserve unmet requests first. Never change a cup already served this shift.
+    used = store.served_flavors(graph.day_index)
+    ids = graph.arrival_ids
+    remaining = [graph.node(key) for key in ids[ids.index(arrival.node_id):]]
+    candidates = []
+    for node in remaining:
+        assert node.customer_id is not None
+        recent = store.recent_services(node.customer_id, through)
+        candidates.append((node, VisitPreference.from_services(recent)))
+    candidates.sort(key=lambda item: item[1].retry, reverse=True)
+    for node, preference in candidates:
+        assert node.customer_id is not None
+        choice = daily_order_for_customer(
+            node.customer_id, graph.source_event_id(node), graph.day_index, used, preference,
+        )
+        if node.node_id == arrival.node_id:
+            order = draft if choice.requested_drink_id == draft.requested_drink_id else replace(
+                choice, order_id=draft.order_id,
+            )
+            return order, preference.reminder(order)
+        used.add(choice.preference_tags[0])
+    raise ValueError("arrival is missing from its shift")
 
 
 def _daily_order(store: WorldStore, scene_id: str, order_id: str, version: str) -> _DailyOrder | None:
