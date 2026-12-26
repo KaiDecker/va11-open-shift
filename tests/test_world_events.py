@@ -4,9 +4,10 @@ import json
 import os
 import tempfile
 import threading
-import time
 import unittest
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -588,87 +589,59 @@ class WorldEventTests(unittest.TestCase):
             self.assertEqual(CountingProvider.dialogue_calls, 0)
             self.assertEqual(CountingProvider.player_calls, 0)
 
-    def test_prepare_story_day_does_not_wait_for_next_day_provider(self) -> None:
-        class BlockingProvider(MockProvider):
-            started = False
-            calls = 0
-
-            def generate_world_event_candidates(self, day, context):
-                type(self).started = True
-                type(self).calls += 1
-                # Keep the provider deliberately slower than the assertion
-                # threshold so a loaded CI worker cannot make this test
-                # flaky while still proving prepare_story_day is non-blocking.
-                time.sleep(0.75)
-                return (
-                    PublicWorldEvent(
-                        "prefetched_transit_day_2",
-                        "city",
-                        "developing",
-                        "下一天的交通安排有变化",
-                        "施工让常用线路需要绕行。",
-                        ("alma", "stella"),
-                    ),
-                )
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            service = WorldSceneService(
-                Path(temp_dir) / "world.sqlite3",
-                provider_factory=BlockingProvider,
-                advance_minutes=0,
-                daily_story_mode=True,
-                prefetch_days=1,
-            )
-            started = time.monotonic()
-            result = service.prepare_story_day({"request_id": "prefetch-open"})
-            elapsed = time.monotonic() - started
-            self.assertEqual(result["status"], "ready")
-            self.assertLess(elapsed, 0.5)
-            service.wait_for_background_generation(5)
-            with WorldStore(service.db_path) as store:
-                self.assertEqual(BlockingProvider.calls, 1)
-                self.assertIsNotNone(
-                    store.get_daily_story_graph(2, DAILY_STORY_GRAPH_VERSION)
-                )
-                self.assertIsNotNone(
-                    store.get_meta("llm_public_event_selection:2")
-                )
-
-    def test_foreground_can_take_over_while_prefetch_is_waiting(self) -> None:
+    @contextmanager
+    def _paused_prefetch(self, path: Path) -> Iterator[tuple[WorldSceneService, ThreadPoolExecutor]]:
+        """Hold tomorrow's provider reply until today's assertions have finished."""
         started = threading.Event()
         release = threading.Event()
+        requested_days = []
+        event = self._event()
 
-        class SlowProvider(MockProvider):
+        class BlockingProvider(MockProvider):
             def generate_world_event_candidates(self, day, context):
+                requested_days.append(day)
                 started.set()
-                release.wait(5)
-                return (WorldEventTests._event(),)
+                if not release.wait(15):
+                    raise TimeoutError("test did not release the provider")
+                return (event,)
 
-        with tempfile.TemporaryDirectory() as temp_dir:
-            service = WorldSceneService(
-                Path(temp_dir) / "world.sqlite3", provider_factory=SlowProvider,
-                daily_story_mode=True, prefetch_days=1,
-            )
-            service.prepare_story_day({})
+        service = WorldSceneService(
+            path, provider_factory=BlockingProvider, advance_minutes=0, daily_story_mode=True, prefetch_days=1,
+        )
+        with ThreadPoolExecutor(max_workers=1) as foreground:
+            prepared = foreground.submit(service.prepare_story_day, {"request_id": "prefetch-open"})
             try:
-                self.assertTrue(started.wait(2))
-                with ThreadPoolExecutor(max_workers=1) as executor:
-                    try:
-                        opening = executor.submit(service.open_scene, {"request_id": "today"})
-                        self.assertEqual(opening.result(timeout=2).scene_id, "opening_day_1")
-                        tomorrow = executor.submit(service.prepare_daily_story_skeleton, 2)
-                        graph = tomorrow.result(timeout=2)
-                    finally:
-                        release.set()
+                self.assertTrue(started.wait(5), "tomorrow's event generation did not start")
+                self.assertEqual(prepared.result(timeout=5)["status"], "ready")
+                yield service, foreground
             finally:
                 release.set()
                 service.wait_for_background_generation(5)
-            with WorldStore(service.db_path) as store:
+        self.assertEqual(requested_days, [2])
+
+    def test_prepare_story_day_does_not_wait_for_next_day_provider(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            with self._paused_prefetch(path), WorldStore(path) as store:
+                self.assertEqual(store.get_daily_story_graph(1, DAILY_STORY_GRAPH_VERSION)["status"], "ready")
+                self.assertIsNone(store.get_meta("llm_public_event_selection:2"))
+            with WorldStore(path) as store:
+                self.assertEqual(store.get_daily_story_graph(2, DAILY_STORY_GRAPH_VERSION)["status"], "ready")
+                self.assertIsNotNone(store.get_meta("llm_public_event_selection:2"))
+
+    def test_foreground_can_take_over_while_prefetch_is_waiting(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            with self._paused_prefetch(path) as (service, foreground):
+                opening = foreground.submit(service.open_scene, {"request_id": "today"})
+                self.assertEqual(opening.result(timeout=5).scene_id, "opening_day_1")
+                graph = foreground.submit(service.prepare_daily_story_skeleton, 2).result(timeout=5)
+            with WorldStore(path) as store:
                 self.assertIsNone(store.get_meta("llm_public_event_selection:2"))
                 self.assertIsNotNone(store.get_meta("scheduled_public_event_selection:2"))
                 record = store.get_daily_story_graph(2, DAILY_STORY_GRAPH_VERSION)
                 self.assertEqual(record["graph"], graph.to_dict())
-                receipt = json.loads(store.get_meta("background_generation:2"))
+                receipt = store.meta_record("background_generation:2")
                 self.assertIn(receipt["status"], {"ready", "fallback"})
 
     def test_prefetch_provider_failure_uses_local_event_and_is_idempotent(self) -> None:
@@ -705,53 +678,19 @@ class WorldEventTests(unittest.TestCase):
                 self.assertIsNotNone(graph)
 
     def test_prefetch_timeout_is_persisted_and_does_not_block_later_completion(self) -> None:
-        class BlockingProvider(MockProvider):
-            started = threading.Event()
-            release = threading.Event()
-
-            def generate_world_event_candidates(self, day, context):
-                type(self).started.set()
-                type(self).release.wait(5)
-                return (
-                    PublicWorldEvent(
-                        "prefetched_timeout_day_2",
-                        "city",
-                        "developing",
-                        "延迟生成的交通事件",
-                        "后台任务稍后完成。",
-                        ("alma", "stella"),
-                    ),
-                )
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            service = WorldSceneService(
-                Path(temp_dir) / "world.sqlite3",
-                provider_factory=BlockingProvider,
-                advance_minutes=0,
-                daily_story_mode=True,
-                prefetch_days=1,
-            )
-            service.prepare_story_day({"request_id": "prefetch-timeout"})
-            self.assertTrue(BlockingProvider.started.wait(2))
-            service.wait_for_background_generation(0.01)
-            with WorldStore(service.db_path) as store:
-                timed_out = json.loads(
-                    store.get_meta("background_generation:2") or "{}"
-                )
-            self.assertEqual(timed_out.get("status"), "timeout")
-            self.assertEqual(timed_out.get("timeout_seconds"), 0.01)
-
-            BlockingProvider.release.set()
-            service.wait_for_background_generation(5)
-            with WorldStore(service.db_path) as store:
-                completed = json.loads(
-                    store.get_meta("background_generation:2") or "{}"
-                )
-                self.assertIn(completed.get("status"), {"ready", "fallback"})
-                self.assertTrue(completed.get("timeout_observed"))
-                self.assertIsNotNone(
-                    store.get_daily_story_graph(2, DAILY_STORY_GRAPH_VERSION)
-                )
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            with self._paused_prefetch(path) as (service, _):
+                service.wait_for_background_generation(0.01)
+                with WorldStore(path) as store:
+                    timed_out = store.meta_record("background_generation:2")
+                    self.assertEqual(timed_out["status"], "timeout")
+                    self.assertEqual(timed_out["timeout_seconds"], 0.01)
+            with WorldStore(path) as store:
+                completed = store.meta_record("background_generation:2")
+                self.assertIn(completed["status"], {"ready", "fallback"})
+                self.assertTrue(completed["timeout_observed"])
+                self.assertEqual(store.get_daily_story_graph(2, DAILY_STORY_GRAPH_VERSION)["status"], "ready")
 
     def test_three_consecutive_story_days_materialize_and_replay_idempotently(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

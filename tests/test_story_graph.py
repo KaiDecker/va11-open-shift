@@ -5,7 +5,6 @@ import json
 import re
 import tempfile
 import threading
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -332,19 +331,6 @@ class DailyStoryGraphTests(unittest.TestCase):
         self.assertLessEqual(max(len(line.text) for line in reaction.lines), 72)
 
     @staticmethod
-    def _wait_for_status(db_path: Path, day_index: int, status: str) -> None:
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            with WorldStore(db_path) as store:
-                record = store.get_daily_story_graph(
-                    day_index, DAILY_STORY_GRAPH_VERSION
-                )
-                if record is not None and record["status"] == status:
-                    return
-            time.sleep(0.01)
-        raise AssertionError(f"day {day_index} did not reach {status}")
-
-    @staticmethod
     def _prepare(db_path: Path) -> DailyStoryGraph:
         return WorldSceneService(
             db_path,
@@ -362,20 +348,40 @@ class DailyStoryGraphTests(unittest.TestCase):
             "outcome": outcome,
         }
 
-    @classmethod
-    def _ack_opening_gates(cls, service: WorldSceneService, prefix: str) -> None:
-        """Advance the Stage 19 pre-opening and music gates."""
-        for index in (1, 2):
-            scene = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": f"{prefix}-gate-open-{index}",
-                    "client_session_id": "story-session-0001",
-                }
-            )
-            service.ack_scene(
-                cls._ack(scene.scene_id, f"{prefix}-gate-ack-{index}", "continued_in_bar")
-            )
+    @staticmethod
+    def _open(service: WorldSceneService, key: str) -> ScenePackage:
+        return service.open_scene({
+            "protocol_version": 1, "request_id": f"open-{key}", "client_session_id": "story-session-0001",
+        })
+
+    def _continue_scene(self, service: WorldSceneService, expected_id: str) -> ScenePackage:
+        scene = self._open(service, expected_id)
+        self.assertEqual(scene.scene_id, expected_id)
+        self.assertIsNone(scene.order)
+        service.ack_scene(self._ack(scene.scene_id, f"ack-{expected_id}", "continued_in_bar"))
+        return scene
+
+    def _start_shift(self, service: WorldSceneService) -> None:
+        self._continue_scene(service, "opening_day_1")
+        doorbell = self._continue_scene(service, "doorbell_day_1")
+        self.assertTrue(all(line.speaker_id is None for line in doorbell.lines))
+        suffix = "_local" if service.experience_mode == "local" else ""
+        self._continue_scene(service, f"pre_opening_day_1{suffix}")
+        self._continue_scene(service, "music_selection_day_1")
+
+    def _start_order(self, service: WorldSceneService, key: str) -> ScenePackage:
+        scene = self._open(service, key)
+        self.assertIsNotNone(scene.order)
+        service.ack_scene(self._ack(scene.scene_id, f"start-{key}", "order_started"))
+        return scene
+
+    def _order_request(self, scene: ScenePackage, key: str) -> dict[str, object]:
+        assert scene.order is not None
+        return {
+            "protocol_version": 1, "request_id": f"serve-{key}", "client_session_id": "story-session-0001",
+            "scene_id": scene.scene_id, "order_id": scene.order.order_id,
+            "drink": self._exact_drink(scene.order.requested_drink_id),
+        }
 
     @staticmethod
     def _exact_drink(drink_id: str) -> dict[str, object]:
@@ -452,30 +458,16 @@ class DailyStoryGraphTests(unittest.TestCase):
             )
             service.prepare_story_day({"request_id": "stage19-prepare"})
 
-            def open_scene(request_id: str):
-                return service.open_scene(
-                    {
-                        "protocol_version": 1,
-                        "request_id": request_id,
-                        "client_session_id": "stage19-session",
-                    }
-                )
-
-            opening = open_scene("stage19-opening")
-            service.ack_scene(self._ack(opening.scene_id, "stage19-a1", "continued_in_bar"))
-            doorbell = open_scene("stage19-doorbell")
-            service.ack_scene(self._ack(doorbell.scene_id, "stage19-a2", "continued_in_bar"))
-            pre_opening = open_scene("stage19-pre")
-            self.assertEqual(pre_opening.scene_id, "pre_opening_day_1")
+            self._continue_scene(service, "opening_day_1")
+            self._continue_scene(service, "doorbell_day_1")
+            pre_opening = self._continue_scene(service, "pre_opening_day_1")
             self.assertGreaterEqual(len(pre_opening.lines), 2)
-            service.ack_scene(self._ack(pre_opening.scene_id, "stage19-a3", "continued_in_bar"))
-            music = open_scene("stage19-music")
+            # Opening the native jukebox must not advance the game until READY.
+            music = self._open(service, "music")
             self.assertEqual(music.scene_id, "music_selection_day_1")
-            # The Python cursor is not advanced by opening the gate; the game
-            # client must acknowledge it only after the vanilla jukebox READY
-            # button closes the native UI.
-            service.ack_scene(self._ack(music.scene_id, "stage19-a4", "continued_in_bar"))
-            first = open_scene("stage19-first")
+            self.assertEqual(self._open(service, "music-again"), music)
+            service.ack_scene(self._ack(music.scene_id, "ready", "continued_in_bar"))
+            first = self._open(service, "first")
             self.assertIsNotNone(first.order)
             self.assertGreaterEqual(len(first.lines), 3)
 
@@ -593,8 +585,7 @@ class DailyStoryGraphTests(unittest.TestCase):
             path = Path(temp_dir) / "world.sqlite3"
             service = WorldSceneService(path, daily_story_mode=True, experience_mode="local")
             service.prepare_story_day({})
-            self._ack_opening_gates(service, "intro")
-            self._ack_opening_gates(service, "music")
+            self._start_shift(service)
             arrival = service.open_scene({"request_id": "arrival"})
             self.assertEqual(len(arrival.lines), 2)
             self.assertTrue(arrival.lines[0].text.endswith(arrival.order.display_text))
@@ -626,50 +617,23 @@ class DailyStoryGraphTests(unittest.TestCase):
                 advance_minutes=0,
             )
             service.prepare_story_day({"request_id": "local-prepare"})
-            opening = service.open_scene(
-                {"protocol_version": 1, "request_id": "local-open-1", "client_session_id": "local"}
-            )
-            service.ack_scene(self._ack(opening.scene_id, "local-ack-1", "continued_in_bar"))
-            doorbell = service.open_scene(
-                {"protocol_version": 1, "request_id": "local-open-2", "client_session_id": "local"}
-            )
-            service.ack_scene(self._ack(doorbell.scene_id, "local-ack-2", "continued_in_bar"))
-            self._ack_opening_gates(service, "local")
-            arrival = service.open_scene(
-                {"protocol_version": 1, "request_id": "local-open-3", "client_session_id": "local"}
-            )
-            assert arrival.order is not None
-            service.ack_scene(self._ack(arrival.scene_id, "local-ack-3", "order_started"))
-            result = service.resolve_order(
-                {
-                    "protocol_version": 1,
-                    "request_id": "local-order-1",
-                    "client_session_id": "local",
-                    "scene_id": arrival.scene_id,
-                    "order_id": arrival.order.order_id,
-                    "drink": self._exact_drink(arrival.order.requested_drink_id),
-                }
-            )
+            self._start_shift(service)
+            arrival = self._start_order(service, "local")
+            result = service.resolve_order(self._order_request(arrival, "local"))
             self.assertIn("我先走了", result.scene.lines[-1].text)
             self.assertNotIn("安排", "".join(line.text for line in result.scene.lines))
-
-    def _start_shift(self, service: WorldSceneService) -> None:
-        self._ack_opening_gates(service, "entrance")
-        self._ack_opening_gates(service, "pre-opening")
 
     def _serve_customer(
         self, service: WorldSceneService, key: str, *, wrong: bool = False,
     ) -> tuple[DrinkOrder, OrderResolution]:
-        scene = service.open_scene({"request_id": f"open-{key}"})
-        self.assertIsNotNone(scene.order)
-        service.ack_scene(self._ack(scene.scene_id, f"start-{key}", "order_started"))
-        drink = self._exact_drink(scene.order.requested_drink_id)
+        scene = self._start_order(service, key)
+        request = self._order_request(scene, key)
         if wrong:
-            drink.update(adelhyde=1, bronson_extract=0, powdered_delta=0, flanergide=0, karmotrine=0)
-        result = service.resolve_order({
-            "request_id": f"serve-{key}", "order_id": scene.order.order_id,
-            "scene_id": scene.scene_id, "drink": drink,
-        })
+            request["drink"] = {
+                "adelhyde": 1, "bronson_extract": 0, "powdered_delta": 0, "flanergide": 0,
+                "karmotrine": 0, "ice": 0, "aged": 0, "preparation": "mixed",
+            }
+        result = service.resolve_order(request)
         service.ack_scene(self._ack(result.scene.scene_id, f"leave-{key}", "continued_in_bar"))
         return scene.order, result
 
@@ -837,36 +801,12 @@ class DailyStoryGraphTests(unittest.TestCase):
             service.prepare_story_day({"request_id": "on-demand-prepare"})
             self.assertEqual((provider.dialogue_calls, provider.player_calls), (0, 0))
 
-            opening = service.open_scene(
-                {"protocol_version": 1, "request_id": "on-demand-open-1", "client_session_id": "story-session-0001"}
-            )
-            service.ack_scene(self._ack(opening.scene_id, "on-demand-ack-1", "continued_in_bar"))
-            doorbell = service.open_scene(
-                {"protocol_version": 1, "request_id": "on-demand-open-2", "client_session_id": "story-session-0001"}
-            )
-            service.ack_scene(self._ack(doorbell.scene_id, "on-demand-ack-2", "continued_in_bar"))
-            self._ack_opening_gates(service, "on-demand")
+            self._start_shift(service)
             self.assertEqual((provider.dialogue_calls, provider.player_calls), (2, 2))
 
-            arrival = service.open_scene(
-                {"protocol_version": 1, "request_id": "on-demand-open-3", "client_session_id": "story-session-0001"}
-            )
-            # The arrival now establishes a concrete character event before
-            # the order interrupts it: two customer beats and three short Jill
-            # replies are generated only when this scene is actually reached.
+            arrival = self._start_order(service, "on-demand")
             self.assertEqual((provider.dialogue_calls, provider.player_calls), (4, 5))
-            assert arrival.order is not None
-            service.ack_scene(self._ack(arrival.scene_id, "on-demand-ack-3", "order_started"))
-            service.resolve_order(
-                {
-                    "protocol_version": 1,
-                    "request_id": "on-demand-order-1",
-                    "client_session_id": "story-session-0001",
-                    "scene_id": arrival.scene_id,
-                    "order_id": arrival.order.order_id,
-                    "drink": self._exact_drink(arrival.order.requested_drink_id),
-                }
-            )
+            service.resolve_order(self._order_request(arrival, "on-demand"))
             self.assertEqual((provider.dialogue_calls, provider.player_calls), (6, 6))
             reaction_direction = provider.dialogue_contexts[-1].scene_direction
             assert reaction_direction is not None
@@ -1031,8 +971,7 @@ class DailyStoryGraphTests(unittest.TestCase):
 
             service = session()
             service.prepare_story_day({})
-            self._ack_opening_gates(service, "intro")
-            self._ack_opening_gates(service, "music")
+            self._start_shift(service)
             scene = service.open_scene({"request_id": "arrival"})
             service.ack_scene(self._ack(scene.scene_id, "ack", "order_started"))
             request = {
@@ -1161,8 +1100,7 @@ class DailyStoryGraphTests(unittest.TestCase):
             path = Path(temp_dir) / "world.sqlite3"
             local = WorldSceneService(path, experience_mode="local", daily_story_mode=True)
             local.prepare_story_day({})
-            self._ack_opening_gates(local, "ambient")
-            self._ack_opening_gates(local, "music")
+            self._start_shift(local)
             arrival = local.open_scene({"request_id": "first-order"})
             assert arrival.order is not None
             local.ack_scene(self._ack(arrival.scene_id, "first-ack", "order_started"))
@@ -1519,57 +1457,9 @@ class DailyStoryGraphTests(unittest.TestCase):
                 daily_story_mode=True,
             )
             service.prepare_daily_story_graph(1)
-            opening = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": "story-open-doorbell",
-                    "client_session_id": "story-session-0001",
-                }
-            )
-            self.assertEqual(opening.scene_id, "opening_day_1")
-            service.ack_scene(
-                self._ack(
-                    opening.scene_id,
-                    "story-ack-opening",
-                    "continued_in_bar",
-                )
-            )
-            doorbell = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": "story-open-real-doorbell",
-                    "client_session_id": "story-session-0001",
-                }
-            )
-            self.assertTrue(all(line.speaker_id is None for line in doorbell.lines))
-            service.ack_scene(
-                self._ack(
-                    doorbell.scene_id,
-                    "story-ack-doorbell",
-                    "continued_in_bar",
-                )
-            )
-            self._ack_opening_gates(service, "story")
-            arrival = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": "story-open-1",
-                    "client_session_id": "story-session-0001",
-                }
-            )
-            self.assertIsNotNone(arrival.order)
-            assert arrival.order is not None
-            service.ack_scene(
-                self._ack(arrival.scene_id, "story-ack-1", "order_started")
-            )
-            resolve_request = {
-                "protocol_version": 1,
-                "request_id": "story-order-1",
-                "client_session_id": "story-session-0001",
-                "scene_id": arrival.scene_id,
-                "order_id": arrival.order.order_id,
-                "drink": self._exact_drink(arrival.order.requested_drink_id),
-            }
+            self._start_shift(service)
+            arrival = self._start_order(service, "story")
+            resolve_request = self._order_request(arrival, "story")
             resolution = service.resolve_order(resolve_request)
             self.assertEqual(resolution.result.category, ServiceCategory.EXACT)
             requested_recipe = next(
@@ -1601,20 +1491,8 @@ class DailyStoryGraphTests(unittest.TestCase):
                 }
                 self.assertNotIn(resolution.scene.scene_id, committed_scene_ids)
 
-            service.ack_scene(
-                self._ack(
-                    resolution.scene.scene_id,
-                    "story-ack-2",
-                    "continued_in_bar",
-                )
-            )
-            next_arrival = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": "story-open-2",
-                    "client_session_id": "story-session-0001",
-                }
-            )
+            service.ack_scene(self._ack(resolution.scene.scene_id, "story-ack-2", "continued_in_bar"))
+            next_arrival = self._open(service, "second")
             self.assertIsNotNone(next_arrival.order)
             self.assertNotEqual(next_arrival.scene_id, arrival.scene_id)
             with WorldStore(db_path) as store:
@@ -1646,87 +1524,24 @@ class DailyStoryGraphTests(unittest.TestCase):
             service.wait_for_background_generation()
 
     def test_provider_failure_uses_local_reaction_and_commits_order(self) -> None:
-        class FailingReactionProvider:
-            @staticmethod
-            def decide(context):
-                return MockProvider().decide(context)
-
-            @staticmethod
-            def generate_dialogue_line(context):
+        class FailingReactionProvider(RecordingProvider):
+            def generate_dialogue_line(self, context):
                 raise BYOKTransportError("synthetic reaction transport failure")
-
-            @staticmethod
-            def generate_player_dialogue_line(context):
-                raise BYOKTransportError("synthetic reaction transport failure")
-
-        # Graph preparation, pre-opening, arrival, and reaction each obtain a
-        # provider independently. Fail only the final reaction generation so
-        # the test exercises settlement recovery rather than arrival fallback.
-        providers = [
-            MockProvider(),
-            MockProvider(),
-            MockProvider(),
-            FailingReactionProvider(),
-        ]
-
-        def provider_factory():
-            return providers.pop(0) if providers else FailingReactionProvider()
 
         with tempfile.TemporaryDirectory() as temp_dir:
             db_path = Path(temp_dir) / "world.sqlite3"
             service = WorldSceneService(
-                db_path,
-                provider_factory=provider_factory,
-                advance_minutes=0,
-                daily_story_mode=True,
-                # Dialogue provider failure must not roll back the already
-                # committed local drink result.
-                allow_provider_fallback=False,
+                db_path, advance_minutes=0, daily_story_mode=True, allow_provider_fallback=False,
             )
-            graph = service.prepare_daily_story_graph(1)
-            self.assertEqual(graph.day_index, 1)
-            opening = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": "fallback-open-1",
-                    "client_session_id": "fallback-session-0001",
-                }
-            )
-            service.ack_scene(
-                self._ack(opening.scene_id, "fallback-ack-1", "continued_in_bar")
-            )
-            doorbell = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": "fallback-open-2",
-                    "client_session_id": "fallback-session-0001",
-                }
-            )
-            service.ack_scene(
-                self._ack(doorbell.scene_id, "fallback-ack-2", "continued_in_bar")
-            )
-            self._ack_opening_gates(service, "fallback")
-            arrival = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": "fallback-open-3",
-                    "client_session_id": "fallback-session-0001",
-                }
-            )
-            assert arrival.order is not None
-            service.ack_scene(
-                self._ack(arrival.scene_id, "fallback-ack-3", "order_started")
-            )
-            request = {
-                "protocol_version": 1,
-                "request_id": "fallback-order-1",
-                "client_session_id": "fallback-session-0001",
-                "scene_id": arrival.scene_id,
-                "order_id": arrival.order.order_id,
-                "drink": self._exact_drink(arrival.order.requested_drink_id),
-            }
-            resolution = service.resolve_order(request)
-            replay = service.resolve_order(request)
+            self.assertEqual(service.prepare_daily_story_graph(1).day_index, 1)
+            self._start_shift(service)
+            arrival = self._start_order(service, "fallback")
+            request = self._order_request(arrival, "fallback")
+            # Fail only the reaction. Do not assume how many times the factory was called.
+            with patch.object(service, "provider_factory", return_value=FailingReactionProvider()) as factory:
+                resolution = service.resolve_order(request)
+                replay = service.resolve_order(request)
+                factory.assert_called_once_with()
             self.assertEqual(resolution, replay)
             self.assertEqual(resolution.result.category, ServiceCategory.EXACT)
             self.assertTrue(resolution.scene.scene_id.startswith("day_1_customer_1_exact"))
@@ -1943,36 +1758,8 @@ class DailyStoryGraphTests(unittest.TestCase):
                 advance_minutes=0,
                 daily_story_mode=True,
             )
-            opening = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": "failure-open-1",
-                    "client_session_id": "story-session-0001",
-                }
-            )
-            service.ack_scene(
-                self._ack(opening.scene_id, "failure-ack-1", "continued_in_bar")
-            )
-            # Provider failure is contained in the player flow and produces a
-            # local scene while the diagnostic remains available.
-            doorbell = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": "failure-open-2",
-                    "client_session_id": "story-session-0001",
-                }
-            )
-            service.ack_scene(
-                self._ack(doorbell.scene_id, "failure-ack-2", "continued_in_bar")
-            )
-            self._ack_opening_gates(service, "failure")
-            arrival = service.open_scene(
-                {
-                    "protocol_version": 1,
-                    "request_id": "failure-open-3",
-                    "client_session_id": "story-session-0001",
-                }
-            )
+            self._start_shift(service)
+            arrival = self._open(service, "failure")
             self.assertIsNotNone(arrival.order)
             self.assertTrue(
                 any(
@@ -1992,173 +1779,53 @@ class DailyStoryGraphTests(unittest.TestCase):
                 assert record is not None
                 self.assertEqual(record["status"], "ready")
 
+    def _play_to_settlement(self, service: WorldSceneService) -> tuple[ScenePackage, int]:
+        service.prepare_daily_story_graph(1)
+        self._start_shift(service)
+        income = 0
+        for index in (1, 2, 3):
+            if index == 3:
+                self._continue_scene(service, "break_day_1")
+            _, resolution = self._serve_customer(service, str(index))
+            self.assertGreater(resolution.income_delta, 0)
+            income += resolution.income_delta
+            if index == 2:
+                self.assertIn("先走了", resolution.scene.lines[-1].text)
+        self._continue_scene(service, "closing_day_1")
+        settlement = self._open(service, "settlement")
+        self.assertEqual(settlement.scene_id, "settlement_day_1")
+        self.assertIn(f"¥{income}", settlement.lines[0].text)
+        return settlement, income
+
+    def _assert_settled_once(self, path: Path, income: int) -> None:
+        with WorldStore(path) as store:
+            self.assertEqual(store.get_meta("current_story_day"), "2")
+            self.assertEqual(store.get_meta("last_completed_story_day"), "1")
+            self.assertEqual(store.get_meta("shift_phase"), "playing")
+            self.assertEqual(store.get_meta("player_shift_income"), "0")
+            self.assertEqual(store.get_meta("player_shift_income_day_1"), str(income))
+            self.assertEqual(store.event_counts()["player_shift_completed"], 1)
+
     def test_completed_shift_opens_next_day_without_requiring_save(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            db_path = Path(temp_dir) / "world.sqlite3"
-            service = WorldSceneService(
-                db_path,
-                provider_factory=MockProvider,
-                advance_minutes=0,
-                daily_story_mode=True,
-            )
-            graph = service.prepare_daily_story_graph(1)
-            request_index = 1
-
-            def opened():
-                nonlocal request_index
-                scene = service.open_scene(
-                    {
-                        "protocol_version": 1,
-                        "request_id": f"day-loop-open-{request_index}",
-                        "client_session_id": "day-loop-session-0001",
-                    }
-                )
-                request_index += 1
-                return scene
-
-            opening = opened()
-            self.assertEqual(opening.scene_id, "opening_day_1")
-            service.ack_scene(
-                self._ack(opening.scene_id, "day-loop-ack-opening", "continued_in_bar")
-            )
-            doorbell = opened()
-            service.ack_scene(
-                self._ack(doorbell.scene_id, "day-loop-ack-doorbell", "continued_in_bar")
-            )
-            self._ack_opening_gates(service, "day-loop")
-
-            arrivals = [
-                node for node in graph.nodes if node.kind is StoryNodeKind.ARRIVAL_ORDER
-            ]
-            expected_income = 0
-            for index, _ in enumerate(arrivals, start=1):
-                if index == 3:
-                    break_scene = opened()
-                    self.assertEqual(break_scene.scene_id, "break_day_1")
-                    service.ack_scene(
-                        self._ack(
-                            break_scene.scene_id,
-                            "day-loop-ack-break",
-                            "continued_in_bar",
-                        )
-                    )
-                arrival = opened()
-                assert arrival.order is not None
-                service.ack_scene(
-                    self._ack(
-                        arrival.scene_id,
-                        f"day-loop-ack-arrival-{index}",
-                        "order_started",
-                    )
-                )
-                resolution = service.resolve_order(
-                    {
-                        "protocol_version": 1,
-                        "request_id": f"day-loop-order-{index}",
-                        "client_session_id": "day-loop-session-0001",
-                        "scene_id": arrival.scene_id,
-                        "order_id": arrival.order.order_id,
-                        "drink": self._exact_drink(arrival.order.requested_drink_id),
-                    }
-                )
-                expected_income += resolution.income_delta
-                if index == 2:
-                    self.assertIn("先走了", resolution.scene.lines[-1].text)
-                service.ack_scene(
-                    self._ack(
-                        resolution.scene.scene_id,
-                        f"day-loop-ack-result-{index}",
-                        "continued_in_bar",
-                    )
-                )
-
-            closing = opened()
-            self.assertEqual(closing.scene_id, "closing_day_1")
-            service.ack_scene(
-                self._ack(closing.scene_id, "day-loop-ack-closing", "continued_in_bar")
-            )
-            settlement = opened()
-            self.assertEqual(settlement.scene_id, "settlement_day_1")
-            self.assertIn(f"¥{expected_income}", settlement.lines[0].text)
-            service.ack_scene(
-                self._ack(
-                    settlement.scene_id,
-                    "day-loop-ack-settlement",
-                    "continued_in_bar",
-                )
-            )
-            next_opening = opened()
-            self.assertEqual(next_opening.scene_id, "opening_day_2")
-            with WorldStore(db_path) as store:
-                self.assertEqual(store.get_meta("current_story_day"), "2")
-                self.assertEqual(store.get_meta("shift_phase"), "playing")
-                self.assertEqual(store.get_meta("player_shift_income"), "0")
-                self.assertEqual(
-                    store.get_meta("player_shift_income_day_1"), str(expected_income)
-                )
-                completed = [
-                    event
-                    for event in store.list_events()
-                    if event["event_type"] == "player_shift_completed"
-                ]
-                self.assertEqual(len(completed), 1)
-
-            service.wait_for_background_generation()
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            service = WorldSceneService(path, daily_story_mode=True, advance_minutes=0)
+            settlement, income = self._play_to_settlement(service)
+            service.ack_scene(self._ack(settlement.scene_id, "settle", "continued_in_bar"))
+            self.assertEqual(self._open(service, "next").scene_id, "opening_day_2")
+            self._assert_settled_once(path, income)
 
     def test_apartment_prepare_recovers_lost_settlement_ack(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            db_path = Path(temp_dir) / "world.sqlite3"
-            service = WorldSceneService(
-                db_path,
-                provider_factory=MockProvider,
-                advance_minutes=0,
-                daily_story_mode=True,
-            )
-            service.prepare_daily_story_graph(1)
-            with WorldStore(db_path) as store:
-                with store.transaction():
-                    store._conn.execute(
-                        "UPDATE daily_story_progress SET status = 'completed', "
-                        "current_node_id = NULL "
-                        "WHERE day_index = 1 AND generation_version = ?",
-                        (DAILY_STORY_GRAPH_VERSION,),
-                    )
-                    store.set_meta("player_shift_income", "180")
-            prepared = service.prepare_story_day({"request_id": "recover-prepare"})
-            self.assertEqual(prepared["world_day"], 2)
-            with WorldStore(db_path) as store:
-                self.assertEqual(store.get_meta("current_story_day"), "2")
-                self.assertEqual(store.get_meta("last_completed_story_day"), "1")
-                self.assertEqual(store.get_meta("player_shift_income"), "0")
-                self.assertEqual(store.get_meta("player_shift_income_day_1"), "180")
-                self.assertEqual(
-                    len(
-                        [
-                            event
-                            for event in store.list_events()
-                            if event["event_type"] == "player_shift_completed"
-                        ]
-                    ),
-                    1,
-                )
-
-            # A late client acknowledgement for the recovered settlement is
-            # an idempotent success, not a false day-mismatch failure.
-            settlement = service._settlement_scene(1, 180)
-            with WorldStore(db_path) as store:
-                with store.transaction():
-                    store.set_meta("bridge_scene:settlement_day_1", "ambient")
-                    store.set_meta(
-                        "bridge_scene_payload:settlement_day_1",
-                        json.dumps(settlement.to_dict(), ensure_ascii=False),
-                    )
-            service.ack_scene(
-                self._ack(
-                    "settlement_day_1",
-                    "recover-late-settlement-ack",
-                    "continued_in_bar",
-                )
-            )
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            service = WorldSceneService(path, daily_story_mode=True, advance_minutes=0)
+            settlement, income = self._play_to_settlement(service)
+            # Simulate leaving the bar with the settlement displayed but not acknowledged.
+            resumed = WorldSceneService(path, daily_story_mode=True, advance_minutes=0)
+            self.assertEqual(resumed.prepare_story_day({"request_id": "recover"})["world_day"], 2)
+            self._assert_settled_once(path, income)
+            resumed.ack_scene(self._ack(settlement.scene_id, "late", "continued_in_bar"))
+            self._assert_settled_once(path, income)
 
     def test_stage_ten_save_gate_is_released_when_story_is_prepared(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
