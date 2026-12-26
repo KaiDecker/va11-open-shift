@@ -71,6 +71,23 @@ class SimulationTests(unittest.TestCase):
             self.assertEqual(first_state, second_state)
             self.assertEqual(first_events, second_events)
 
+    def test_failed_resume_does_not_consume_an_overdue_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            with WorldStore(path) as store:
+                create_demo_world(store, MockProvider())
+                queued = store.scheduled_count()
+                self.assertGreater(queued, 0)
+                # A bar settlement advances the clock without running simulator turns.
+                store.set_current_tick(DAY_MINUTES)
+            for attempt in range(2):
+                with self.subTest(attempt=attempt), WorldStore(path) as store:
+                    engine = create_demo_world(store, MockProvider())
+                    with self.assertRaisesRegex(ValueError, "world time cannot move backwards"):
+                        engine.run_days(1)
+                    self.assertEqual(store.current_tick, DAY_MINUTES)
+                    self.assertEqual(store.scheduled_count(), queued)
+
     def test_resume_matches_continuous_simulation(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             continuous_path = Path(temp_dir) / "continuous.sqlite3"

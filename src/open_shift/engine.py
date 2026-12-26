@@ -125,10 +125,13 @@ class SimulationEngine:
         provider_errors = 0
 
         while True:
-            scheduled = self.store.pop_next_scheduled(target_tick)
-            if scheduled is None:
-                break
-            self.store.set_current_tick(scheduled.tick)
+            # A failed clock advance must leave the turn queued for recovery.
+            # Release the database lock before consulting the provider.
+            with self.store.transaction():
+                scheduled = self.store.pop_next_scheduled(target_tick)
+                if scheduled is None:
+                    break
+                self.store.set_current_tick(scheduled.tick)
             if scheduled.event_type == "invitation_due":
                 invitation_id = scheduled.payload.get("invitation_id")
                 if isinstance(invitation_id, int):
