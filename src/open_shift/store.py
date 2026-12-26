@@ -179,6 +179,17 @@ class WorldStore:
                 CREATE INDEX IF NOT EXISTS idx_events_tick
                 ON events(tick, event_id);
 
+                CREATE INDEX IF NOT EXISTS idx_events_type
+                ON events(event_type, event_id);
+
+                CREATE INDEX IF NOT EXISTS idx_transcript_scene
+                ON events(json_extract(payload_json, '$.scene_id'))
+                WHERE event_type = 'dialogue_transcript';
+
+                CREATE INDEX IF NOT EXISTS idx_public_event_key
+                ON events(json_extract(payload_json, '$.event_key'))
+                WHERE event_type = 'public_world_event';
+
                 CREATE TABLE IF NOT EXISTS memories (
                     memory_id INTEGER PRIMARY KEY AUTOINCREMENT,
                     agent_id TEXT NOT NULL REFERENCES agents(agent_id),
@@ -359,6 +370,36 @@ class WorldStore:
             "SELECT value FROM world_meta WHERE key = ?", (key,)
         ).fetchone()
         return default if row is None else str(row["value"])
+
+    def set_meta_record(self, key: str, **fields: Any) -> None:
+        self.set_meta(key, _json_dump(fields))
+
+    def meta_record(self, key: str) -> dict[str, Any]:
+        """Read an optional receipt, including saves that predate it."""
+        raw = self.get_meta(key)
+        if raw:
+            try:
+                value = json.loads(raw)
+                if isinstance(value, dict):
+                    return value
+            except ValueError:
+                pass
+        return {}
+
+    def future_selections(self, day: int) -> Iterator[dict[str, Any]]:
+        """Read only receipts for days that are not yet visible to the player."""
+        for prefix in ("scheduled_public_event_selection:", "llm_public_event_selection:"):
+            rows = self._conn.execute(
+                "SELECT value FROM world_meta WHERE key GLOB ? AND CAST(substr(key, ?) AS INTEGER) > ?",
+                (prefix + "*", len(prefix) + 1, day),
+            )
+            for row in rows:
+                try:
+                    record = json.loads(row["value"])
+                except ValueError:
+                    continue
+                if isinstance(record, dict):
+                    yield record
 
     @property
     def current_tick(self) -> int:
@@ -1004,9 +1045,47 @@ class WorldStore:
         ).fetchone()
         return self._event_from_row(row) if row is not None else None
 
+    def iter_events(
+        self, *types: str, newest_first: bool = False, limit: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream matching records in ledger order without decoding unrelated payloads."""
+        sql = "SELECT * FROM events"
+        params: tuple[Any, ...] = types
+        if types:
+            sql += " WHERE event_type IN (" + ",".join("?" for _ in types) + ")"
+        sql += " ORDER BY event_id " + ("DESC" if newest_first else "ASC")
+        if limit is not None:
+            sql += " LIMIT ?"
+            params += (limit,)
+        return (self._event_from_row(row) for row in self._conn.execute(sql, params))
+
     def list_events(self) -> list[dict[str, Any]]:
-        rows = self._conn.execute("SELECT * FROM events ORDER BY event_id")
-        return [self._event_from_row(row) for row in rows]
+        return list(self.iter_events())
+
+    def public_event(self, key: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            """SELECT * FROM events WHERE event_type = 'public_world_event'
+               AND json_extract(payload_json, '$.event_key') = ? ORDER BY event_id LIMIT 1""",
+            (key,),
+        ).fetchone()
+        return self._event_from_row(row) if row is not None else None
+
+    def has_transcript(self, scene_id: str, story_day: int, lines: list[dict[str, str]]) -> bool:
+        rows = self._conn.execute(
+            """SELECT payload_json FROM events WHERE event_type = 'dialogue_transcript'
+               AND json_extract(payload_json, '$.scene_id') = ?""",
+            (scene_id,),
+        )
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            if payload.get("story_day") == story_day and payload.get("lines") == lines:
+                return True
+        return False
+
+    def event_counts(self) -> dict[str, int]:
+        return dict(self._conn.execute(
+            "SELECT event_type, count(*) FROM events GROUP BY event_type ORDER BY event_type"
+        ))
 
     def append_memory(
         self,

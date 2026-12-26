@@ -2,16 +2,14 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import threading
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import narrative, scene_dialogue
+from . import event_ledger, narrative, scene_dialogue, story_sources
 from .bridge import (
     BridgeError,
     OrderResolution,
@@ -21,10 +19,9 @@ from .bridge import (
 )
 from .byok import BYOKBudgetExceeded, BYOKError
 from .event_schedule import (
-    LLM_PUBLIC_EVENT_VERSION,
-    SCHEDULED_PUBLIC_EVENT_VERSION,
-    _SCHEDULED_PUBLIC_EVENTS,
-    select_scheduled_public_event,
+    SCHEDULED_PUBLIC_EVENT_VERSION as SCHEDULED_PUBLIC_EVENT_VERSION,
+    _SCHEDULED_PUBLIC_EVENTS as _SCHEDULED_PUBLIC_EVENTS,
+    select_scheduled_public_event as select_scheduled_public_event,
 )
 from .diagnostics import emit_dialogue_transcript, emit_timing, monotonic_seconds
 from .drinks import (
@@ -41,20 +38,10 @@ from .order_service import commit_order, publish_reaction
 from .providers import ModelProvider, MockProvider
 from .scenario import create_demo_world
 from .store import WorldStore, story_day_for_scene
-from .world_events import (
-    CODE_OWNED_DAY_ONE_EVENTS,
-    CityEventChainStage,
-    PublicWorldEvent,
-    character_story_arcs_for_day,
-    character_story_event,
-    city_event_chain_stages_through_day,
-    tablet_chain_stage_item,
-    tablet_feed_item,
-    validate_public_world_event_candidates,
-)
+from .story_prefetch import StoryPrefetch
+from .world_events import PublicWorldEvent
 from .story_graph import (
     DAILY_STORY_GRAPH_VERSION,
-    MAX_DAILY_CUSTOMERS,
     DailyStoryGraph,
     StoryGraphNode,
     StoryNodeKind,
@@ -72,30 +59,6 @@ _NON_NARRATIVE_EVENTS = {
     "player_scene_ack",
     "provider_error",
 }
-# Only events with a user-facing social or public-world meaning may become
-# customer scenes.  Engine bookkeeping and lifecycle events are intentionally
-# excluded even when they happen to have an actor and target.
-_NARRATIVE_EVENT_TYPES = frozenset(
-    {
-        "public_world_event",
-        "city_event_chain_stage",
-        "character_story_stage",
-        "worked",
-        "rested",
-        "travelled",
-        "message_sent",
-        "talked",
-        "bar_visited",
-        "invitation_created",
-        "invitation_kept",
-        "invitation_declined",
-        "promise_made",
-        "promise_fulfilled",
-        "promise_broken",
-        "story_arc_resolved",
-        "goal_completed",
-    }
-)
 _SHIFT_PHASE_PLAYING = "playing"
 _SHIFT_PHASE_SAVE_REQUIRED = "save_required"
 
@@ -138,14 +101,13 @@ class WorldSceneService:
         self.prefetch_days = prefetch_days
         self.experience_mode = experience_mode
         self.allow_provider_fallback = allow_provider_fallback
+        self._events = event_ledger.EventLedger(seed, self._story_graph_version(), self._report_error)
         self._dialogue = scene_dialogue.SceneDialogue(experience_mode, self._report_error)
         self._lock = threading.RLock()
         # Only provider-backed builds serialize behind network I/O. Scene
         # requests and the worker registry must never take that lock.
         self._provider_generation_lock = threading.Lock()
-        self._worker_lock = threading.Lock()
-        self._generation_threads: dict[int, threading.Thread] = {}
-        self._generation_cancel_reports: set[int] = set()
+        self._prefetch = StoryPrefetch(self.db_path, self._story_graph_version(), self._report_error)
 
     def _story_graph_version(self) -> str:
         """Keep local and Agent dialogue graphs isolated in the same save."""
@@ -200,496 +162,23 @@ class WorldSceneService:
         )
 
     def publish_public_world_event(self, event: PublicWorldEvent) -> int:
-        """Persist one event idempotently for both dialogue and tablet use."""
-
-        payload_json = json.dumps(
-            event.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True
-        )
         with self._lock, WorldStore(self.db_path) as store:
-            meta_key = f"public_world_event:{event.event_key}"
-            prior = store.get_meta(meta_key)
-            if prior is not None:
-                record = json.loads(prior)
-                if record.get("payload") != payload_json:
-                    raise BridgeError(
-                        409,
-                        "world_event_conflict",
-                        "world event key was already used with different content",
-                    )
-                return int(record["event_id"])
-            with store.transaction():
-                event_id = store.append_event(
-                    store.current_tick,
-                    "public_world_event",
-                    event.affected_agents[0] if event.affected_agents else None,
-                    event.affected_agents[1] if len(event.affected_agents) > 1 else None,
-                    payload=event.to_dict(),
-                )
-                store.set_meta(
-                    meta_key,
-                    json.dumps(
-                        {"event_id": event_id, "payload": payload_json},
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
-            return event_id
-
-    def _world_event_generation_context(
-        self, store: WorldStore, day: int
-    ) -> dict[str, Any]:
-        """Build a small, non-secret observation for an optional provider."""
-
-        recent: list[dict[str, Any]] = []
-        for record in store.list_events()[-16:]:
-            if record.get("event_type") not in {"public_world_event", "character_story_stage"}:
-                continue
-            payload = record.get("payload")
-            if not isinstance(payload, Mapping):
-                continue
-            item = {
-                key: payload[key]
-                for key in ("event_key", "category", "status", "headline", "summary", "affected_agents")
-                if key in payload
-            }
-            if item:
-                recent.append(item)
-        return {
-            "day": day,
-            "world_seed": int(
-                store.get_meta("world_seed", str(self.seed)) or self.seed
-            ),
-            "allowed_categories": sorted(
-                {"city", "security", "technology", "health", "culture", "economy", "local"}
-            ),
-            "allowed_agents": list(narrative.AGENT_IDS),
-            "recent_events": recent[-8:],
-        }
-
-    def _ensure_llm_public_event(
-        self,
-        store: WorldStore,
-        day: int,
-        provider: Any,
-    ) -> bool:
-        """Try one provider proposal and atomically persist its selection.
-
-        Returns ``True`` only when an LLM candidate set is already persisted
-        or was accepted now.  Every failure is intentionally converted to a
-        caller-visible timing record and ``False`` so the code-owned pool can
-        keep the day playable.
-        """
-
-        method = getattr(provider, "generate_world_event_candidates", None)
-        if not callable(method):
-            method = getattr(provider, "generate_public_world_event_candidates", None)
-        if not callable(method):
-            return False
-        attempt_key = f"llm_public_event_attempt:{day}"
-        prior_attempt = store.get_meta(attempt_key)
-        if prior_attempt is not None:
-            try:
-                attempt = json.loads(prior_attempt)
-                if isinstance(attempt, Mapping):
-                    if attempt.get("status") == "fallback":
-                        return False
-                    if attempt.get("status") == "accepted":
-                        return True
-            except (TypeError, ValueError, json.JSONDecodeError):
-                pass
-        selection_key = f"llm_public_event_selection:{day}"
-        candidates_key = f"llm_public_event_candidates:{day}"
-        selection_payload = store.get_meta(selection_key)
-        if selection_payload is not None:
-            try:
-                selection = json.loads(selection_payload)
-                if isinstance(selection, Mapping) and selection.get("event_id"):
-                    return True
-            except (TypeError, ValueError, json.JSONDecodeError):
-                pass
-
-        started = monotonic_seconds()
-        emit_timing("world_event_generation_start", day=day)
-        try:
-            raw = method(day, self._world_event_generation_context(store, day))
-            candidates = validate_public_world_event_candidates(raw)
-            existing_keys = {
-                str(event.get("payload", {}).get("event_key"))
-                for event in store.list_events()
-                if event.get("event_type") == "public_world_event"
-                and isinstance(event.get("payload"), Mapping)
-            }
-            if any(event.event_key in existing_keys for event in candidates):
-                raise ValueError("world event candidate key was already persisted")
-            raw_seed = store.get_meta("world_seed")
-            world_seed = int(raw_seed) if raw_seed is not None else int(self.seed)
-            digest = hashlib.blake2b(
-                f"{world_seed}:{day}:{LLM_PUBLIC_EVENT_VERSION}".encode(),
-                digest_size=8,
-            ).digest()
-            selected = candidates[int.from_bytes(digest, "big") % len(candidates)]
-            candidates_record = {
-                "day": day,
-                "seed": world_seed,
-                "version": LLM_PUBLIC_EVENT_VERSION,
-                "candidates": [event.to_dict() for event in candidates],
-                "selected_event_key": selected.event_key,
-            }
-            with store.transaction():
-                # A concurrent retry may have completed while the provider
-                # request was in flight; retain that durable result.
-                prior = store.get_meta(selection_key)
-                if prior is not None:
-                    return True
-                # Foreground play can select the local event or finish the
-                # skeleton while the network request is in flight.
-                if store.get_meta(f"scheduled_public_event_selection:{day}") is not None:
-                    return False
-                record = store.get_daily_story_graph(day, self._story_graph_version())
-                if record is not None and record["status"] == "ready":
-                    return False
-                if raw_seed is None:
-                    store.set_meta("world_seed", str(world_seed))
-                event_id = store.append_event(
-                    store.current_tick,
-                    "public_world_event",
-                    selected.affected_agents[0] if selected.affected_agents else None,
-                    selected.affected_agents[1] if len(selected.affected_agents) > 1 else None,
-                    payload=selected.to_dict(),
-                )
-                store.set_meta(
-                    candidates_key,
-                    json.dumps(candidates_record, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
-                )
-                store.set_meta(
-                    selection_key,
-                    json.dumps(
-                        {
-                            "day": day,
-                            "event_id": event_id,
-                            "event_key": selected.event_key,
-                            "seed": world_seed,
-                            "version": LLM_PUBLIC_EVENT_VERSION,
-                        },
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
-                store.set_meta(
-                    attempt_key,
-                    json.dumps(
-                        {"day": day, "status": "accepted", "version": LLM_PUBLIC_EVENT_VERSION},
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
-            emit_timing(
-                "world_event_generation_end",
-                day=day,
-                candidate_count=len(candidates),
-                selected_event_key=selected.event_key,
-                elapsed_ms=round((monotonic_seconds() - started) * 1000),
-            )
-            return True
-        except Exception as exc:
-            # Provider errors are intentionally reduced to a type-only
-            # diagnostic. Do not write model text, prompts, or secrets into
-            # timing.log or SQLite metadata.
-            emit_timing(
-                "world_event_generation_error",
-                day=day,
-                elapsed_ms=round((monotonic_seconds() - started) * 1000),
-                error_type=type(exc).__name__,
-            )
-            emit_timing(
-                "world_event_generation_fallback",
-                day=day,
-                error_type=type(exc).__name__,
-            )
-            # A failed attempt is a durable decision for this day.  This
-            # prevents repeated room refreshes from spending another API call
-            # while preserving the deterministic code-owned fallback.
-            with store.transaction():
-                store.set_meta(
-                    attempt_key,
-                    json.dumps(
-                        {
-                            "day": day,
-                            "status": "fallback",
-                            "error_type": type(exc).__name__,
-                            "version": LLM_PUBLIC_EVENT_VERSION,
-                        },
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
-            self._report_error("world event candidate generation", exc)
-            return False
-
-    def _ensure_scheduled_public_event(
-        self,
-        store: WorldStore,
-        provider: Any | None = None,
-        *,
-        day: int | None = None,
-    ) -> None:
-        """Materialize one reproducibly selected public event for the day.
-
-        The catalogue is deliberately code-owned: model output can discuss an
-        event but cannot invent or persist one.  A selection receipt and an
-        event receipt make retries and repeated scene opens idempotent.  The
-        legacy event receipt check keeps databases created before candidate
-        selection from acquiring a second event for the same day.
-        """
-
-        if day is None:
-            day = int(store.get_meta("current_story_day", "1") or 1)
-        if isinstance(day, bool) or not isinstance(day, int) or day < 1:
-            raise ValueError("day must be a positive integer")
-        # LLM candidates are optional.  A persisted selection always wins on
-        # retries, including calls made later by the provider-free skeleton.
-        if store.get_meta(f"llm_public_event_selection:{day}") is not None:
-            return
-        selection_key = f"scheduled_public_event_selection:{day}"
-        if (
-            provider is not None
-            and store.get_meta(selection_key) is None
-            and self._ensure_llm_public_event(store, day, provider)
-        ):
-            return
-        candidates = _SCHEDULED_PUBLIC_EVENTS.get(day, ())
-        if not candidates:
-            return
-
-        # A phase-26 database has an event-specific receipt but no selection
-        # receipt.  Preserve any already-materialized event during upgrade.
-        # This check also prevents a partial/interrupted write from creating a
-        # second candidate if the selection receipt and event receipt diverge.
-        selected = next(
-            (
-                event
-                for event in candidates
-                if store.get_meta(f"scheduled_public_event:{event.event_key}")
-                is not None
-            ),
-            None,
-        )
-        if selected is None:
-            selection_payload = store.get_meta(selection_key)
-            if selection_payload is not None:
-                try:
-                    selection = json.loads(selection_payload)
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    selection = None
-                if isinstance(selection, Mapping):
-                    event_key = selection.get("event_key")
-                    selected = next(
-                        (event for event in candidates if event.event_key == event_key),
-                        None,
-                    )
-
-        raw_seed = store.get_meta("world_seed")
-        world_seed = int(raw_seed) if raw_seed is not None else int(self.seed)
-        if selected is None:
-            selected = select_scheduled_public_event(day, world_seed)
-        if selected is None:
-            return
-
-        receipt_key = f"scheduled_public_event:{selected.event_key}"
-        selection_record = {
-            "day": day,
-            "event_key": selected.event_key,
-            "seed": world_seed,
-            "version": SCHEDULED_PUBLIC_EVENT_VERSION,
-        }
-        with store.transaction():
-            if store.get_meta(f"llm_public_event_selection:{day}") is not None:
-                return
-            # Establish the seed before the engine is constructed.  This also
-            # makes a first preparation independent of a later service retry.
-            if raw_seed is None:
-                store.set_meta("world_seed", str(world_seed))
-            if store.get_meta(selection_key) is None:
-                store.set_meta(
-                    selection_key,
-                    json.dumps(selection_record, separators=(",", ":"), sort_keys=True),
-                )
-            if store.get_meta(receipt_key) is not None:
-                return
-            event_id = store.append_event(
-                store.current_tick,
-                "public_world_event",
-                selected.affected_agents[0] if selected.affected_agents else None,
-                selected.affected_agents[1] if len(selected.affected_agents) > 1 else None,
-                payload=selected.to_dict(),
-            )
-            store.set_meta(
-                receipt_key,
-                json.dumps(
-                    {"event_id": event_id, "event_key": selected.event_key},
-                    separators=(",", ":"),
-                    sort_keys=True,
-                ),
-            )
-
-    @staticmethod
-    def _ensure_city_event_chain(store: WorldStore, day: int) -> None:
-        """Materialize each rule-owned lifecycle stage once, without provider calls."""
-
-        for stage in city_event_chain_stages_through_day(day):
-            receipt_key = f"city_event_chain_stage:{stage.chain_id}:{stage.stage_day}"
-            if store.get_meta(receipt_key) is not None:
-                continue
-            with store.transaction():
-                if store.get_meta(receipt_key) is not None:
-                    continue
-                payload = stage.to_dict()
-                event_id = store.append_event(
-                    store.current_tick,
-                    "city_event_chain_stage",
-                    stage.affected_agents[0],
-                    stage.affected_agents[1] if len(stage.affected_agents) > 1 else None,
-                    payload=payload,
-                )
-                store.set_meta(
-                    receipt_key,
-                    json.dumps(
-                        {"event_id": event_id, "chain_id": stage.chain_id, "stage_day": stage.stage_day},
-                        separators=(",", ":"), sort_keys=True,
-                    ),
-                )
-
-    @staticmethod
-    def _ensure_character_story_events(store: WorldStore, day: int) -> None:
-        """Materialize one stage of each canon arc, once per arc and day.
-
-        The ledger is the durable hand-off between the simulation and the
-        dialogue layer.  Storing the stage as an ordinary event keeps retries,
-        graph generation, and later transcript inspection deterministic.
-        """
-
-        for arc, stage in character_story_arcs_for_day(day):
-            receipt_key = f"character_story_stage:{arc.arc_id}:{stage.day}"
-            if store.get_meta(receipt_key) is not None:
-                continue
-            payload = character_story_event(arc, stage)
-            with store.transaction():
-                if store.get_meta(receipt_key) is not None:
-                    continue
-                event_id = store.append_event(
-                    store.current_tick,
-                    "character_story_stage",
-                    arc.owner_id,
-                    arc.counterpart_id,
-                    payload=payload,
-                )
-                store.set_meta(
-                    receipt_key,
-                    json.dumps(
-                        {"event_id": event_id, "arc_id": arc.arc_id, "stage_day": stage.day},
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
-
-    @staticmethod
-    def _ensure_day_one_public_events(store: WorldStore, day: int) -> None:
-        """Materialize the bounded Day 1 canon exactly once.
-
-        The simulation bootstrap also emits internal story-arc events. Those
-        are useful for continuity but are not customer-story source material;
-        persist the three code-owned public headlines before selecting sources.
-        """
-
-        if day != 1:
-            return
-        for event in CODE_OWNED_DAY_ONE_EVENTS:
-            receipt_key = f"day_one_public_event:{event.event_key}"
-            if store.get_meta(receipt_key) is not None:
-                continue
-            with store.transaction():
-                # Re-check inside the transaction so a retry cannot append a
-                # duplicate receipt after an interrupted preparation.
-                if store.get_meta(receipt_key) is not None:
-                    continue
-                event_id = store.append_event(
-                    store.current_tick,
-                    "public_world_event",
-                    event.affected_agents[0] if event.affected_agents else None,
-                    event.affected_agents[1] if len(event.affected_agents) > 1 else None,
-                    payload=event.to_dict(),
-                )
-                store.set_meta(
-                    receipt_key,
-                    json.dumps(
-                        {"event_id": event_id, "event_key": event.event_key},
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
+            return event_ledger.publish(store, event)
 
     def tablet_feed(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        raw_limit = request.get("limit", 5)
-        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not 1 <= raw_limit <= 8:
-            raise ValueError("tablet feed limit must be between 1 and 8")
         with self._lock, WorldStore(self.db_path) as store:
+            return story_sources.tablet_feed(store, request.get("limit", 5))
+
+    _ensure_city_event_chain = staticmethod(event_ledger.ensure_city_event_chain)
+    _ensure_day_one_public_events = staticmethod(event_ledger.ensure_day_one_public_events)
+    _daily_source_events = staticmethod(story_sources.select_sources)
+
+    def _ensure_scheduled_public_event(
+        self, store: WorldStore, provider: Any = None, *, day: int | None = None,
+    ) -> None:
+        if day is None:
             day = int(store.get_meta("current_story_day", "1") or 1)
-            public_events = [
-                event
-                for event in store.list_events()
-                if event["event_type"] == "public_world_event"
-            ]
-            chain_events = [
-                event for event in store.list_events()
-                if event["event_type"] == "city_event_chain_stage"
-            ]
-            items = []
-            seen_keys: set[str] = set()
-            seen_content: set[tuple[str, str]] = set()
-            if day == 1 and not public_events:
-                for index, event in enumerate(CODE_OWNED_DAY_ONE_EVENTS, start=1):
-                    items.append(tablet_feed_item(1000000 + index, 0, event))
-                    seen_keys.add(event.event_key)
-                    seen_content.add((event.headline, event.summary))
-                    if len(items) == raw_limit:
-                        break
-            for record in reversed(public_events):
-                if len(items) >= raw_limit:
-                    break
-                payload = record["payload"]
-                if not isinstance(payload, Mapping):
-                    raise ValueError("persisted public world event was invalid")
-                event = PublicWorldEvent.from_dict(payload)
-                content_key = (event.headline, event.summary)
-                if event.event_key in seen_keys or content_key in seen_content:
-                    continue
-                items.append(tablet_feed_item(record["event_id"], record["tick"], event))
-                seen_keys.add(event.event_key)
-                seen_content.add(content_key)
-                if len(items) == raw_limit:
-                    break
-            for record in reversed(chain_events):
-                if len(items) >= raw_limit:
-                    break
-                payload = record["payload"]
-                if not isinstance(payload, Mapping):
-                    raise ValueError("persisted city event chain stage was invalid")
-                stage = CityEventChainStage(
-                    str(payload["chain_id"]), int(payload["stage_day"]),
-                    str(payload["lifecycle"]), str(payload["status"]),
-                    str(payload["headline"]), str(payload["summary"]),
-                    tuple(payload["affected_agents"]),
-                )
-                item = tablet_chain_stage_item(record["event_id"], record["tick"], stage)
-                if item["event_key"] in seen_keys or (stage.headline, stage.summary) in seen_content:
-                    continue
-                items.append(item)
-                seen_keys.add(item["event_key"])
-                seen_content.add((stage.headline, stage.summary))
-            return {
-                "world_day": day,
-                "items": items,
-            }
+        self._events.ensure_scheduled(store, day, provider)
 
     def _migrate_story_day(self, store: WorldStore, day: int) -> None:
         """Switch dialogue in place only for the two modes of the same ruleset."""
@@ -761,7 +250,7 @@ class WorldSceneService:
         # the scene job worker.
         self.prepare_daily_story_skeleton(day_index)
         if self.prefetch_days:
-            self._start_daily_story_generation(day_index + 1)
+            self._prefetch.start(day_index + 1, self.prepare_daily_story_graph)
         return {
             "world_day": day_index,
             "status": "ready",
@@ -782,9 +271,9 @@ class WorldSceneService:
         """Build the same cursor and orders with or without generated dialogue."""
         nodes: list[StoryGraphNode] = []
         used_flavors: set[str] = set()
-        public_event = self._public_world_event_for_day(store, day_index)
+        public_event = story_sources.public_event_for_day(store, day_index)
         for index, event in enumerate(events, start=1):
-            event = self._augment_event_with_public_context(event, public_event)
+            event = story_sources.with_public_context(event, public_event)
             # The vanilla day-10+ rhythm places the break before the third
             # customer. Keep that boundary in provider context as well, so
             # second-half lines do not accidentally reopen the day or talk as
@@ -953,12 +442,10 @@ class WorldSceneService:
                 return cached
             self._engine(store, MockProvider())
             self._ensure_day_one_public_events(store, day_index)
-            self._ensure_character_story_events(store, day_index)
+            event_ledger.ensure_character_story_events(store, day_index)
             self._ensure_scheduled_public_event(store, day=day_index)
             if record is None:
-                source_events = self._daily_source_events(store.list_events(), day_index)
-                if not source_events:
-                    raise ValueError("world did not contain a story source event")
+                source_events = story_sources.daily_sources(store, day_index)
                 source_tick = store.current_tick
                 source_event_ids = tuple(int(event["event_id"]) for event in source_events)
             else:
@@ -1061,71 +548,6 @@ class WorldSceneService:
             alcoholic,
         )
 
-    @staticmethod
-    def _daily_source_events(
-        events: list[dict[str, Any]],
-        story_day: int | None = None,
-    ) -> tuple[dict[str, Any], ...]:
-        selected: list[dict[str, Any]] = []
-        customers: set[str] = set()
-        # Character arcs are the concrete canon for bar conversations. Public
-        # headlines remain useful background and only fill an empty seat.
-        character_events = [
-            event
-            for event in events
-            if event["event_type"] == "character_story_stage"
-            and (
-                story_day is None
-                or not isinstance(event.get("payload"), Mapping)
-                or int(event["payload"].get("stage_day", -1)) == story_day
-            )
-        ]
-        has_character_canon = bool(character_events)
-        if story_day is not None and (has_character_canon or story_day > 1):
-            # Prefer today's arcs. Once they end, rotate the available
-            # customers and use their latest narrative event.
-            by_customer: dict[str, dict[str, Any]] = {}
-            for event in reversed(events):
-                if event["event_type"] not in _NARRATIVE_EVENT_TYPES:
-                    continue
-                payload = event.get("payload")
-                if isinstance(payload, Mapping) and int(payload.get("stage_day", 0)) > story_day:
-                    continue
-                customer = narrative.customer(narrative.participants(event))
-                by_customer.setdefault(customer, event)
-            today = {}
-            for event in character_events:
-                customer = narrative.customer(narrative.participants(event))
-                today.setdefault(customer, event)
-            rotation = ("alma", "sei", "dorothy", "stella")
-            start = (story_day - 1) % len(rotation)
-            seats = rotation[start:] + rotation[:start]
-            selected = [today[c] for c in seats if c in today]
-            selected.extend(by_customer[c] for c in seats if c not in today and c in by_customer)
-            return tuple(selected[:MAX_DAILY_CUSTOMERS])
-        ordered = [
-            *character_events,
-            *reversed(events),
-        ] if has_character_canon else [
-            *[event for event in events if event["event_type"] == "public_world_event"],
-            *reversed(events),
-        ]
-        for event in ordered:
-            if event["event_type"] not in _NARRATIVE_EVENT_TYPES:
-                continue
-            customer = narrative.customer(
-                narrative.participants(event)
-            )
-            if customer in customers:
-                continue
-            selected.append(event)
-            customers.add(customer)
-            if len(selected) == MAX_DAILY_CUSTOMERS:
-                break
-        if not has_character_canon:
-            selected.reverse()
-        return tuple(selected)
-
     def prepare_daily_story_graph(self, day_index: int) -> DailyStoryGraph:
         """Generate or replay one bounded day without committing draft effects."""
 
@@ -1157,7 +579,7 @@ class WorldSceneService:
             if record is None:
                 self._engine(store, MockProvider())
                 self._ensure_day_one_public_events(store, day_index)
-                self._ensure_character_story_events(store, day_index)
+                event_ledger.ensure_character_story_events(store, day_index)
                 # Materialize the day's provider event before taking the
                 # source-event snapshot.  Otherwise a freshly generated LLM
                 # event would be persisted too late to appear in the graph.
@@ -1174,9 +596,7 @@ class WorldSceneService:
                     if self.prefetch_days == 1 and self.allow_provider_fallback:
                         provider = MockProvider()
                 self._ensure_scheduled_public_event(store, provider, day=day_index)
-                source_events = self._daily_source_events(store.list_events(), day_index)
-                if not source_events:
-                    raise ValueError("world did not contain a story source event")
+                source_events = story_sources.daily_sources(store, day_index)
                 source_tick = store.current_tick
                 source_event_ids = tuple(
                     int(event["event_id"]) for event in source_events
@@ -1273,110 +693,6 @@ class WorldSceneService:
             raise ValueError("persisted bridge event was missing")
         return event
 
-    @classmethod
-    def _public_world_event_for_day(
-        cls, store: WorldStore, day_index: int
-    ) -> dict[str, Any] | None:
-        """Return the durable public headline selected for ``day_index``.
-
-        Public events do not carry authority over the story graph.  This
-        lookup only joins the selected event into dialogue observations.  The
-        selection receipts are checked first so events from earlier days can
-        never leak into a later day's prompt; the latest-event fallback keeps
-        manually published Day 1 events useful on legacy databases.
-        """
-
-        records = [
-            event
-            for event in store.list_events()
-            if event.get("event_type") in {"public_world_event", "city_event_chain_stage"}
-            and isinstance(event.get("payload"), Mapping)
-        ]
-        if not records:
-            return None
-        by_id = {int(event["event_id"]): event for event in records}
-
-        def event_from_meta(key: str) -> dict[str, Any] | None:
-            raw = store.get_meta(key)
-            if raw is None:
-                return None
-            try:
-                value = json.loads(raw)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                return None
-            if not isinstance(value, Mapping):
-                return None
-            try:
-                event_id = int(value.get("event_id", 0))
-            except (TypeError, ValueError):
-                event_id = 0
-            if event_id in by_id:
-                return by_id[event_id]
-            event_key = value.get("event_key")
-            if isinstance(event_key, str):
-                return next(
-                    (
-                        event
-                        for event in records
-                        if event.get("payload", {}).get("event_key") == event_key
-                    ),
-                    None,
-                )
-            return None
-
-        # LLM selection metadata contains an event id and is authoritative for
-        # the current day.  Stage 26 selection uses a key plus a receipt.
-        selected = event_from_meta(f"llm_public_event_selection:{day_index}")
-        if selected is not None:
-            return selected
-        scheduled = event_from_meta(f"scheduled_public_event_selection:{day_index}")
-        if scheduled is not None:
-            return scheduled
-        chain_stages = [
-            event for event in records
-            if event.get("event_type") == "city_event_chain_stage"
-            and isinstance(event.get("payload"), Mapping)
-            and int(event["payload"].get("stage_day", 0)) <= day_index
-        ]
-        if chain_stages:
-            return max(
-                chain_stages,
-                key=lambda event: int(event["payload"].get("stage_day", 0)),
-            )
-        if day_index == 1:
-            for event in reversed(records):
-                event_key = event.get("payload", {}).get("event_key")
-                if isinstance(event_key, str) and event_key.startswith("city_news_day_1_"):
-                    continue
-                return event
-            return records[-1]
-        return None
-
-    @staticmethod
-    def _augment_event_with_public_context(
-        event: Mapping[str, Any], public_event: Mapping[str, Any] | None
-    ) -> dict[str, Any]:
-        """Copy an event with a bounded public-world observation for dialogue."""
-
-        if public_event is None or event.get("event_type") == "public_world_event":
-            return dict(event)
-        public_payload = public_event.get("payload")
-        if not isinstance(public_payload, Mapping):
-            return dict(event)
-        context = {
-            key: public_payload[key]
-            for key in ("category", "status", "headline", "summary", "affected_agents")
-            if key in public_payload
-        }
-        if not context:
-            return dict(event)
-        copy = dict(event)
-        payload = event.get("payload")
-        merged_payload = dict(payload) if isinstance(payload, Mapping) else {}
-        merged_payload["public_world_event_context"] = context
-        copy["payload"] = merged_payload
-        return copy
-
     @staticmethod
     def _dialogue_memory_summary(
         scene: ScenePackage, display_names: Mapping[str, str], observer_id: str,
@@ -1418,10 +734,7 @@ class WorldSceneService:
         ):
             return
         speakers = tuple(dict.fromkeys(line.speaker_id for line in scene.lines))
-        source_event = next(
-            (item for item in store.list_events() if item["event_id"] == source_event_id),
-            None,
-        )
+        source_event = store.get_event(source_event_id)
         event_payload = source_event.get("payload", {}) if source_event else {}
         event_participants = event_payload.get("participants", [])
         if not isinstance(event_participants, (list, tuple)):
@@ -1510,31 +823,13 @@ class WorldSceneService:
             "scene_id": scene_id,
             "lines": lines,
         }
-        payload_json = json.dumps(
-            payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-        )
         receipt_key = f"dialogue_transcript:{scene_id}"
-        prior = store.get_meta(receipt_key)
-        if prior is not None:
-            # A matching receipt is the common retry path.  Do not append a
-            # second event even if the scene ACK receipt was lost.
+        if store.get_meta(receipt_key) is not None:
             return
-        # Migrate/repair an event written by the pre-receipt implementation
-        # without creating a duplicate transcript.
-        for event in store.list_events():
-            if event.get("event_type") != "dialogue_transcript":
-                continue
-            existing = event.get("payload")
-            if (
-                isinstance(existing, Mapping)
-                and existing.get("scene_id") == scene_id
-                and existing.get("story_day") == story_day
-                and existing.get("lines") == lines
-            ):
-                store.set_meta(receipt_key, payload_json)
-                return
-        store.append_event(store.current_tick, "dialogue_transcript", None, payload=payload)
-        store.set_meta(receipt_key, payload_json)
+        # Repair a missing legacy receipt without duplicating the displayed lines.
+        if not store.has_transcript(scene_id, story_day, lines):
+            store.append_event(store.current_tick, "dialogue_transcript", None, payload=payload)
+        store.set_meta_record(receipt_key, **payload)
 
     @staticmethod
     def _ambient_scene(day_index: int, kind: str) -> ScenePackage:
@@ -1585,202 +880,45 @@ class WorldSceneService:
             ),
         )
 
-    def _start_daily_story_generation(self, day_index: int) -> None:
-        if self.prefetch_days != 1:
-            return
-
-        def persist_status(status: str, **fields: Any) -> None:
-            """Persist a bounded background-generation receipt for diagnostics."""
-            try:
-                with WorldStore(self.db_path) as store:
-                    prior = store.get_meta(f"background_generation:{day_index}")
-                    try:
-                        previous = json.loads(prior or "{}")
-                    except (TypeError, ValueError, json.JSONDecodeError):
-                        previous = {}
-                    if not isinstance(previous, dict):
-                        previous = {}
-                    payload: dict[str, Any] = {
-                        "day": day_index,
-                        "status": status,
-                        "generation_version": self._story_graph_version(),
-                        **fields,
-                    }
-                    if previous.get("status") == "timeout" or previous.get("timeout_observed"):
-                        payload["timeout_observed"] = True
-                    with store.transaction():
-                        store.set_meta(
-                            f"background_generation:{day_index}",
-                            json.dumps(payload, separators=(",", ":"), sort_keys=True),
-                        )
-            except Exception as exc:
-                # Diagnostics must never make the player flow fail.
-                self._report_error("background generation receipt", exc)
-
-        def generate() -> None:
-            started = monotonic_seconds()
-            persist_status("running")
-            try:
-                graph = self.prepare_daily_story_graph(day_index)
-                with WorldStore(self.db_path) as store:
-                    attempt = store.get_meta(f"llm_public_event_attempt:{day_index}")
-                    used_fallback = False
-                    if attempt is not None:
-                        try:
-                            used_fallback = (
-                                json.loads(attempt).get("status") == "fallback"
-                            )
-                        except (TypeError, ValueError, json.JSONDecodeError):
-                            pass
-                    status = "fallback" if used_fallback else "ready"
-                    persist_status(
-                        status,
-                        node_count=len(graph.nodes),
-                        elapsed_ms=round((monotonic_seconds() - started) * 1000),
-                    )
-                emit_timing(
-                    "background_generation_fallback" if used_fallback else "background_generation_ready",
-                    day=day_index,
-                    node_count=len(graph.nodes),
-                    elapsed_ms=round((monotonic_seconds() - started) * 1000),
-                )
-            except Exception as exc:
-                # The worker is intentionally daemonized.  A provider request
-                # cannot be force-cancelled safely; if it outlives process
-                # shutdown its result is simply not observed by the client.
-                emit_timing(
-                    "background_generation_error",
-                    day=day_index,
-                    error_type=type(exc).__name__,
-                    elapsed_ms=round((monotonic_seconds() - started) * 1000),
-                )
-                persist_status(
-                    "error",
-                    error_type=type(exc).__name__,
-                    elapsed_ms=round((monotonic_seconds() - started) * 1000),
-                )
-                self._report_error("background daily story generation", exc)
-            finally:
-                with self._worker_lock:
-                    current = self._generation_threads.get(day_index)
-                    if current is threading.current_thread():
-                        self._generation_threads.pop(day_index, None)
-                    self._generation_cancel_reports.discard(day_index)
-
-        worker = threading.Thread(
-            target=generate,
-            name=f"open-shift-story-day-{day_index}",
-            daemon=True,
-        )
-        with self._worker_lock:
-            existing = self._generation_threads.get(day_index)
-            if existing is not None and existing.is_alive():
-                return
-            emit_timing("background_generation_start", day=day_index)
-            self._generation_threads[day_index] = worker
-            worker.start()
-
     def wait_for_background_generation(self, timeout_seconds: float = 5.0) -> None:
-        """Wait for currently scheduled graph workers, primarily for clean shutdown."""
+        self._prefetch.wait(timeout_seconds)
 
-        if timeout_seconds < 0:
-            raise ValueError("timeout_seconds must be non-negative")
-        deadline = time.monotonic() + timeout_seconds
-        with self._worker_lock:
-            workers = tuple(self._generation_threads.items())
-        for day_index, worker in workers:
-            remaining = max(0.0, deadline - time.monotonic())
-            worker.join(remaining)
-            if worker.is_alive() and day_index not in self._generation_cancel_reports:
-                # Python cannot safely interrupt an urllib request in a
-                # worker.  Report the timeout as a cancellation request only;
-                # the daemon worker may finish later and its durable result is
-                # still protected by the normal idempotent receipts.
-                emit_timing(
-                    "background_generation_cancel",
-                    day=day_index,
-                    reason="wait_timeout",
-                    force_cancelled=False,
-                )
-                with WorldStore(self.db_path) as store:
-                    prior = store.get_meta(f"background_generation:{day_index}")
-                try:
-                    payload = json.loads(prior or "{}")
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    payload = {}
-                if not isinstance(payload, dict):
-                    payload = {}
-                payload.update(
-                    {
-                        "day": day_index,
-                        "status": "timeout",
-                        "generation_version": self._story_graph_version(),
-                        "timeout_seconds": timeout_seconds,
-                        "timeout_observed": True,
-                    }
-                )
-                with WorldStore(self.db_path) as store, store.transaction():
-                    store.set_meta(
-                        f"background_generation:{day_index}",
-                        json.dumps(payload, separators=(",", ":"), sort_keys=True),
-                    )
-                self._generation_cancel_reports.add(day_index)
-
-    def _pre_opening_scene(self, store: WorldStore, day_index: int) -> ScenePackage:
-        pre_opening_key = self._materialized_scene_key(f"pre_opening_day_{day_index}")
-        pre_opening_payload = store.get_meta(pre_opening_key)
-        if isinstance(pre_opening_payload, str):
+    def _pre_opening_scene(self, store: WorldStore, graph: DailyStoryGraph) -> ScenePackage:
+        day = graph.day_index
+        key = self._materialized_scene_key(f"pre_opening_day_{day}")
+        cached = store.meta_record(key)
+        if cached:
             try:
-                pre_opening = ScenePackage.from_dict(json.loads(pre_opening_payload))
-            except (TypeError, ValueError, json.JSONDecodeError):
-                pre_opening = None
+                return ScenePackage.from_dict(cached)
+            except (TypeError, ValueError):
+                pass
+        if self.experience_mode == "local":
+            scene = scene_dialogue.local_pre_opening_scene(day)
         else:
-            pre_opening = None
-        if pre_opening is None:
-            source_events = self._daily_source_events(store.list_events(), day_index)
-            if not source_events:
-                raise ValueError("world did not contain a story source event")
-            public_event = self._public_world_event_for_day(store, day_index)
-            source_event = self._augment_event_with_public_context(
-                source_events[0], public_event
-            )
-            names = {
-                agent.agent_id: agent.display_name for agent in store.list_agents()
-            }
-            if self.experience_mode == "local":
-                pre_opening = scene_dialogue.local_pre_opening_scene(day_index)
-            else:
-                try:
-                    provider = self.provider_factory()
-                    pre_opening = self._dialogue.pre_opening(
-                        day_index,
-                        source_event,
-                        names,
-                        store.current_tick,
-                        self._engine(store, provider),
-                        provider,
-                    )
-                except Exception as exc:
-                    if not self.allow_provider_fallback:
-                        raise
-                    self._report_error("pre-opening dialogue provider fallback", exc)
-                    pre_opening = self._dialogue.pre_opening(
-                        day_index,
-                        source_events[0],
-                        names,
-                        store.current_tick,
-                        self._engine(store, MockProvider()),
-                        MockProvider(),
-                    )
-            store.set_meta(
-                pre_opening_key,
-                json.dumps(pre_opening.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True),
-            )
-        return pre_opening
+            # Use the same customer source that was frozen when the shift was built.
+            source = self._find_event(store, graph.source_event_ids[0])
+            event = story_sources.with_public_context(source, story_sources.public_event_for_day(store, day))
+            names = {agent.agent_id: agent.display_name for agent in store.list_agents()}
+            try:
+                provider = self.provider_factory()
+                scene = self._dialogue.pre_opening(
+                    day, event, names, store.current_tick, self._engine(store, provider), provider,
+                )
+            except Exception as exc:
+                if not self.allow_provider_fallback:
+                    raise
+                self._report_error("pre-opening dialogue provider fallback", exc)
+                fallback = MockProvider()
+                scene = self._dialogue.pre_opening(
+                    day, event, names, store.current_tick, self._engine(store, fallback), fallback,
+                )
+        store.set_meta_record(key, **scene.to_dict())
+        return scene
 
     def _pending_interlude(
-        self, store: WorldStore, day_index: int, progress: Mapping[str, Any] | None,
+        self, store: WorldStore, graph: DailyStoryGraph, progress: Mapping[str, Any] | None,
     ) -> ScenePackage | None:
+        day_index = graph.day_index
         # Clear stale client hand-off markers before any opening gate can
         # return a scene. Older acceptance databases may retain this flag
         # even though the cursor is not at customer three anymore.
@@ -1810,7 +948,7 @@ class WorldSceneService:
         if all(store.get_meta(f"bridge_ack:pre_opening_day_{day_index}{suffix}") is None
                for suffix in ("", "_local")):
             emit_timing("daily_flow_gate", day=day_index, gate="pre_opening")
-            return self._pre_opening_scene(store, day_index)
+            return self._pre_opening_scene(store, graph)
         for kind in ("music_selection", "break"):
             if kind == "break" and not break_pending:
                 continue
@@ -1832,8 +970,8 @@ class WorldSceneService:
         self, store: WorldStore, day: int, event_id: int, draft: ScenePackage,
     ) -> ScenePackage:
         """Only the selected arrival may request fresh provider dialogue."""
-        event = self._augment_event_with_public_context(
-            self._find_event(store, event_id), self._public_world_event_for_day(store, day)
+        event = story_sources.with_public_context(
+            self._find_event(store, event_id), story_sources.public_event_for_day(store, day)
         )
         names = {agent.agent_id: agent.display_name for agent in store.list_agents()}
         try:
@@ -1876,7 +1014,7 @@ class WorldSceneService:
             if cached is not None:
                 return ScenePackage.from_dict(json.loads(cached)), event_id
             scene = self._arrival_scene(store, graph.day_index, event_id, draft)
-            store.set_meta(key, json.dumps(scene.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True))
+            store.set_meta_record(key, **scene.to_dict())
             return scene, event_id
 
         if node.kind is not StoryNodeKind.RESULT_DIALOGUE:
@@ -1922,7 +1060,7 @@ class WorldSceneService:
             if graph is None:
                 raise BridgeError(503, "story_skeleton_unavailable", "the local story skeleton could not be prepared")
             progress = store.get_daily_story_progress(day, version)
-            scene = self._pending_interlude(store, day, progress)
+            scene = self._pending_interlude(store, graph, progress)
             source: int | str = "ambient"
             record = {"dialogue_version": 3, "request": request_json}
             if scene is None:
@@ -1931,21 +1069,23 @@ class WorldSceneService:
                 scene, source = self._playable_scene(store, graph, node)
                 record.update(story_day=day, story_node_id=node.node_id)
 
-            payload = scene.to_dict()
-            record["scene"] = payload
             with store.transaction():
-                store.set_meta(key, json.dumps(record, ensure_ascii=False, separators=(",", ":"), sort_keys=True))
-                store.set_meta(f"bridge_scene:{scene.scene_id}", source)
-                store.set_meta(
-                    f"bridge_scene_payload:{scene.scene_id}",
-                    json.dumps(payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True),
-                )
+                self._record_scene(store, key, record, scene, source)
                 if "story_node_id" in record:
-                    store.set_meta(
-                        f"story_scene_node:{scene.scene_id}",
-                        json.dumps({"day_index": day, "node_id": record["story_node_id"]}, separators=(",", ":")),
+                    store.set_meta_record(
+                        f"story_scene_node:{scene.scene_id}", day_index=day, node_id=record["story_node_id"],
                     )
             return scene
+
+    @staticmethod
+    def _record_scene(
+        store: WorldStore, key: str, record: dict[str, Any], scene: ScenePackage, source: int | str,
+    ) -> None:
+        payload = scene.to_dict()
+        record["scene"] = payload
+        store.set_meta_record(key, **record)
+        store.set_meta(f"bridge_scene:{scene.scene_id}", source)
+        store.set_meta_record(f"bridge_scene_payload:{scene.scene_id}", **payload)
 
     def scene_speaker_hint(self, request: Mapping[str, Any]) -> str | None:
         """Return the next known portrait without constructing a provider."""
@@ -2009,20 +1149,16 @@ class WorldSceneService:
                     if target_tick > store.current_tick:
                         engine.run_until(target_tick)
                     self._ensure_scheduled_public_event(store)
-                    events = [
-                        item
-                        for item in store.list_events()
+                    day = int(store.get_meta("current_story_day", "1") or 1)
+                    event = next((
+                        item for item in story_sources.visible_events(store, day, newest_first=True)
                         if item["event_type"] not in _NON_NARRATIVE_EVENTS
-                    ]
-                    if not events:
-                        store.append_event(
-                            store.current_tick,
-                            "world_snapshot",
-                            None,
-                            payload={"source": "stage_6_bridge"},
+                    ), None)
+                    if event is None:
+                        event_id = store.append_event(
+                            store.current_tick, "world_snapshot", None, payload={"source": "stage_6_bridge"},
                         )
-                        events = [store.list_events()[-1]]
-                    event = events[-1]
+                        event = self._find_event(store, event_id)
                     issue_tick = store.current_tick
                     record = {
                         "dialogue_version": 2,
@@ -2031,10 +1167,7 @@ class WorldSceneService:
                         "request": request_json,
                         "scene": None,
                     }
-                    store.set_meta(
-                        meta_key,
-                        json.dumps(record, separators=(",", ":"), sort_keys=True),
-                    )
+                    store.set_meta_record(meta_key, **record)
 
             names = {
                 agent.agent_id: agent.display_name for agent in store.list_agents()
@@ -2088,26 +1221,7 @@ class WorldSceneService:
                 persisted_scene = latest.get("scene")
                 if isinstance(persisted_scene, dict):
                     return ScenePackage.from_dict(persisted_scene)
-                latest["scene"] = scene.to_dict()
-                store.set_meta(
-                    meta_key,
-                    json.dumps(
-                        latest,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
-                store.set_meta(f"bridge_scene:{scene.scene_id}", event["event_id"])
-                store.set_meta(
-                    f"bridge_scene_payload:{scene.scene_id}",
-                    json.dumps(
-                        scene.to_dict(),
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                        sort_keys=True,
-                    ),
-                )
+                self._record_scene(store, meta_key, latest, scene, event["event_id"])
             return scene
 
     def resolve_order(self, request: Mapping[str, Any]) -> OrderResolution:
@@ -2182,10 +1296,7 @@ class WorldSceneService:
                     event_id = int(issued or "")
                 except ValueError:
                     raise KeyError("scene_id was not issued by the bridge") from None
-                exists = any(
-                    event["event_id"] == event_id for event in store.list_events()
-                )
-                if not exists:
+                if store.get_event(event_id) is None:
                     raise KeyError("scene_id was not issued by the bridge")
             scene_payload = store.get_meta(f"bridge_scene_payload:{scene_id}")
             if scene_payload is None:

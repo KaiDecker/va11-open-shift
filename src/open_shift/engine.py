@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections import Counter
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -206,8 +205,8 @@ class SimulationEngine:
         rejected_actions: int = 0,
         provider_errors: int = 0,
     ) -> SimulationReport:
-        events = self.store.list_events()
-        counts = Counter(event["event_type"] for event in events)
+        counts = self.store.event_counts()
+        total = sum(counts.values())
         state = self.store.dump_state()
         completed = [
             goal["goal_id"]
@@ -228,15 +227,15 @@ class SimulationEngine:
             "story_arc_started",
             "story_arc_resolved",
         }
-        autonomous_count = sum(counts[event_type] for event_type in autonomous_types)
-        autonomous_ratio = autonomous_count / len(events) if events else 0.0
+        autonomous_count = sum(counts.get(event_type, 0) for event_type in autonomous_types)
+        autonomous_ratio = autonomous_count / total if total else 0.0
         return SimulationReport(
             current_tick=self.store.current_tick,
             elapsed_days=self.store.current_tick / DAY_MINUTES,
             processed_turns=processed_turns,
             rejected_actions=rejected_actions,
             provider_errors=provider_errors,
-            event_counts=dict(sorted(counts.items())),
+            event_counts=counts,
             agents=state["agents"],
             completed_goals=completed,
             memory_count=len(self.store.list_memories()),

@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from open_shift import narrative
+from open_shift import narrative, story_sources
 from open_shift.bridge import BridgeApplication, BridgeConfig, BridgeError
 from open_shift.providers import MockProvider
 from open_shift.world_bridge import (
@@ -24,6 +24,7 @@ from open_shift.story_graph import DAILY_STORY_GRAPH_VERSION
 from open_shift.world_events import (
     CHARACTER_STORY_ARCS,
     CITY_EVENT_CHAINS,
+    CODE_OWNED_DAY_ONE_EVENTS,
     EVENT_AGENTS,
     EVENT_CATEGORIES,
     EVENT_STATUSES,
@@ -46,6 +47,133 @@ class WorldEventTests(unittest.TestCase):
             summary,
             ("alma", "stella"),
         )
+
+    def test_prefetched_news_stays_out_of_current_shift_until_the_day_changes(self) -> None:
+        tomorrow = self._event()
+
+        class Provider(MockProvider):
+            def generate_world_event_candidates(self, day, context):
+                return (tomorrow,)
+
+        for mode in ("local", "agent"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp_dir:
+                path = Path(temp_dir) / "world.sqlite3"
+                service = WorldSceneService(
+                    path, daily_story_mode=True, experience_mode=mode, prefetch_days=1,
+                    provider_factory=Provider,
+                )
+                service.prepare_story_day({})
+                service.wait_for_background_generation(5)
+                expected = tomorrow if mode == "agent" else select_scheduled_public_event(2, 7)
+                keys = {item["event_key"] for item in service.tablet_feed({"limit": 8})["items"]}
+                self.assertEqual(keys, {event.event_key for event in CODE_OWNED_DAY_ONE_EVENTS})
+                with WorldStore(path) as store:
+                    self.assertIsNotNone(store.public_event(expected.event_key))
+                    headline = story_sources.public_event_for_day(store, 1)
+                    self.assertIn(headline["payload"]["event_key"], keys)
+                    context = story_sources.generation_context(store, 1, 7)
+                    self.assertNotIn(expected.event_key, {item["event_key"] for item in context["recent_events"]})
+                    self.assertTrue(all(
+                        row["payload"].get("stage_day", 1) == 1
+                        for row in story_sources.visible_events(store, 1)
+                    ))
+                    store.set_meta("current_story_day", 2)
+                    self.assertEqual(story_sources.public_event_for_day(store, 2)["payload"], expected.to_dict())
+                keys = {item["event_key"] for item in service.tablet_feed({"limit": 8})["items"]}
+                self.assertIn(expected.event_key, keys)
+                self.assertIn("old_town_power_route_stage_2", keys)
+
+    def test_future_provider_choice_cannot_change_today_customer_rotation(self) -> None:
+        event = self._event()
+
+        class Provider(MockProvider):
+            def generate_world_event_candidates(self, day, context):
+                return (event,)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = WorldSceneService(Path(temp_dir) / "world.sqlite3")
+            with WorldStore(service.db_path) as store:
+                first = store.append_event(0, "talked", "alma", "dana")
+                service._ensure_scheduled_public_event(store, Provider(), day=13)
+                self.assertEqual(story_sources.daily_sources(store, 12)[0]["event_id"], first)
+                self.assertEqual(story_sources.daily_sources(store, 13)[0]["payload"], event.to_dict())
+
+    def test_legacy_schedule_receipt_wins_before_requesting_provider(self) -> None:
+        chosen = _SCHEDULED_PUBLIC_EVENTS[2][0]
+
+        class Provider(MockProvider):
+            calls = 0
+
+            def generate_world_event_candidates(self, day, context):
+                self.calls += 1
+                return ()
+
+        provider = Provider()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = WorldSceneService(Path(temp_dir) / "world.sqlite3")
+            with WorldStore(service.db_path) as store:
+                event_id = store.append_event(0, "public_world_event", "alma", payload=chosen.to_dict())
+                store.set_meta_record(f"scheduled_public_event:{chosen.event_key}", event_id=event_id)
+                self.assertIsNone(story_sources.public_event_for_day(store, 1))
+                service._ensure_scheduled_public_event(store, provider, day=2)
+                self.assertEqual(provider.calls, 0)
+                self.assertEqual(store.event_counts(), {"public_world_event": 1})
+                self.assertEqual(story_sources.public_event_for_day(store, 2)["event_id"], event_id)
+
+    def test_late_provider_failure_does_not_replace_accepted_receipt(self) -> None:
+        event = self._event()
+        started = threading.Event()
+        release = threading.Event()
+
+        class LateFailure(MockProvider):
+            def generate_world_event_candidates(self, day, context):
+                started.set()
+                release.wait(5)
+                raise RuntimeError("delayed failure")
+
+        class Accepted(MockProvider):
+            def generate_world_event_candidates(self, day, context):
+                return (event,)
+
+        with tempfile.TemporaryDirectory() as temp_dir, ThreadPoolExecutor(max_workers=1) as pool:
+            service = WorldSceneService(Path(temp_dir) / "world.sqlite3")
+
+            def select(provider):
+                with WorldStore(service.db_path) as store:
+                    service._ensure_scheduled_public_event(store, provider, day=2)
+
+            future = pool.submit(select, LateFailure())
+            try:
+                self.assertTrue(started.wait(2))
+                select(Accepted())
+            finally:
+                release.set()
+            future.result(timeout=5)
+            with WorldStore(service.db_path) as store:
+                self.assertEqual(store.meta_record("llm_public_event_attempt:2")["status"], "accepted")
+                self.assertIsNone(store.get_meta("scheduled_public_event_selection:2"))
+                self.assertEqual(store.event_counts(), {"public_world_event": 1})
+
+    def test_story_and_tablet_do_not_replay_unrelated_transcript_history(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            service = WorldSceneService(Path(temp_dir) / "world.sqlite3", daily_story_mode=True)
+            with WorldStore(service.db_path) as store, store.transaction():
+                for index in range(100):
+                    store.append_event(0, "dialogue_transcript", None, payload={
+                        "story_day": 1, "scene_id": f"legacy_{index}", "lines": [],
+                    })
+            with patch.object(WorldStore, "list_events", side_effect=AssertionError("full event scan")):
+                service.prepare_story_day({})
+                self.assertEqual(len(service.tablet_feed({"limit": 1})["items"]), 1)
+                scene = service.open_scene({"request_id": "opening"})
+                service.ack_scene({
+                    "scene_id": scene.scene_id, "request_id": "ack-opening",
+                    "client_session_id": "session", "outcome": "continued_in_bar",
+                })
+                with WorldStore(service.db_path) as store:
+                    service._persist_dialogue_transcript(store, story_day=1, scene_id="legacy_99", lines=[])
+                    self.assertEqual(store.event_counts()["dialogue_transcript"], 101)
+                    self.assertIsNotNone(store.get_meta("dialogue_transcript:legacy_99"))
 
     def test_public_event_is_idempotent_and_shared_with_tablet(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
