@@ -7,7 +7,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from itertools import product
 from typing import Any
 
-from . import narrative, off_duty
+from . import narrative, off_duty, recollections
 from .drinks import VisitPreference
 from .event_schedule import _SCHEDULED_PUBLIC_EVENTS
 from .models import DAY_MINUTES
@@ -213,14 +213,17 @@ class _VisitHistory:
         self.previous: dict[str, str] = {}
         self.openings: dict[tuple[str, str, int], int] = {}
         self.exchanges: dict[tuple[str, int], int] = {}
-        for when, guest, kind, index in store.recent_visit_sources(day):
+        self.recent: dict[str, list[tuple[int, str, str]]] = {}
+        for when, guest, kind, index, scene_id in store.recent_visit_sources(day):
+            if scene_id and when >= day - 5:
+                self.recent.setdefault(guest, []).append((when, kind, scene_id))
             self.previous[guest] = kind
             self.openings[guest, kind, index] = when
             self.exchanges[kind, index] = when
 
     def choice(self, event: Mapping[str, Any]) -> tuple[int, int, int]:
         guest, kind = event["actor_id"], event["event_type"]
-        # Rotate the guest's own words and the reply shared by different guests.
+        # Rotate the guest's own words and the subject shared by different guests.
         return min(
             (self.openings.get((guest, kind, i), 0), self.exchanges.get((kind, i), 0), i)
             for i in range(len(off_duty.TOPICS[kind]))
@@ -254,8 +257,11 @@ def _visit_topics(
 def visit_event(store: WorldStore, day: int, event: dict[str, Any]) -> dict[str, Any]:
     if event["event_type"] not in off_duty.TOPICS:
         return event
-    _, _, index = _VisitHistory(store, day).choice(event)
-    return {**event, "dialogue_variant": index}
+    history = _VisitHistory(store, day)
+    _, _, index = history.choice(event)
+    guest = event["actor_id"]
+    recall = recollections.for_visit(store, day, guest, event["event_type"], history.recent.get(guest, []))
+    return {**event, "dialogue_variant": index, "recall": recall}
 
 
 def daily_sources(store: WorldStore, day: int) -> tuple[dict[str, Any], ...]:

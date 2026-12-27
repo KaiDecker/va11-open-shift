@@ -47,10 +47,12 @@ def validate_dialogue_scene_flow(
         if scene.lines[-2].speaker_id != customer_id or scene.lines[-2].text != scene.order.display_text:
             raise ValueError("arrival dialogue did not place the order as a beat")
     elif scene_type == "service_reaction":
-        expected = [customer_id, "jill", customer_id, customer_id]
-        if scene.order is not None or customer_id is None or speakers != expected:
+        expected = [customer_id, "jill", customer_id]
+        if len(scene.lines) == 5 and scene.lines[-2].line_id == "service_reply":
+            expected.append("jill")
+        if scene.order is not None or customer_id is None or speakers != [*expected, customer_id]:
             raise ValueError("reaction dialogue structure was invalid")
-        if not scene.lines[-1].text.startswith("我先走了"):
+        if scene.lines[-1].line_id != "departure":
             raise ValueError("reaction dialogue closing beat was invalid")
     else:
         raise ValueError("dialogue scene type was invalid")
@@ -87,11 +89,11 @@ def _repeats_line(scene: ScenePackage) -> bool:
     return False
 
 
-def scene_mentions_event(scene: ScenePackage, event_topic: str) -> bool:
+def scene_mentions_event(scene: ScenePackage, event_topic: str, *, opening_only: bool = False) -> bool:
     terms = event_anchor_terms(event_topic)
     if not terms:
         return True
-    text = "".join(line.text for line in scene.lines)
+    text = scene.lines[0].text if opening_only else "".join(line.text for line in scene.lines)
     return any(term in text for term in terms)
 
 
@@ -182,7 +184,8 @@ def fallback_scene(
         SceneLine("fallback_2", "jill", None, "neutral", reply),
         SceneLine("fallback_3", customer, portrait, "neutral", order.display_text),
     )
-    return ScenePackage(scene_id or f"world_event_{event_id}", lines, order=order)
+    scene = ScenePackage(scene_id or f"world_event_{event_id}", lines, order=order)
+    return local_dialogue.with_recall(scene, event.get("recall"))
 
 
 def arrival_jill_line(customer: str, topic: str) -> str:
@@ -196,15 +199,6 @@ def arrival_jill_line(customer: str, topic: str) -> str:
         "dana": "又有安排卡在一起了？先坐下，把话说清楚。",
     }
     return lines.get(customer, f"{topic}先放一放。你想喝点什么？")
-
-
-def result_closing(result: ServiceResult) -> str:
-    return {
-        ServiceCategory.EXACT: "嗯，就是这个。",
-        ServiceCategory.ACCEPTABLE: "不是原来那杯，不过这个也不错。",
-        ServiceCategory.WRONG: "……Jill，这杯好像不太对。",
-        ServiceCategory.SPECIAL: "这个分量很有诚意。",
-    }[result.category]
 
 
 def result_premise(
@@ -253,26 +247,10 @@ def fallback_reaction(
     else:
         topic = fallback_topic_label(order.customer_id, event_topic, unresolved_question)
         decision = fallback_decision_prompt(order.customer_id, topic, personal_stake, unresolved_question)
-        closing = fallback_departure(order.customer_id, topic, personal_stake, service_event_id)
-    opening = {
-        ServiceCategory.EXACT: f"这杯{result.beverage_name}正合适。",
-        ServiceCategory.ACCEPTABLE: f"{result.beverage_name}？和我点的不一样，不过可以试试。",
-        ServiceCategory.SPECIAL: f"加大杯的{result.beverage_name}？今天这么大方？",
-    }[result.category]
-    jill_prefix = {
-        ServiceCategory.EXACT: "那就好。",
-        ServiceCategory.ACCEPTABLE: "先喝一口。",
-        ServiceCategory.SPECIAL: "杯子大了。",
-    }[result.category]
-    jill_line = f"{jill_prefix}{decision}"
-    customer = order.customer_id
-    portrait = SPEAKER_PORTRAITS[customer]
-    lines = (
-        SceneLine("fallback_1", customer, portrait, "neutral", opening),
-        SceneLine("fallback_2", "jill", None, "neutral", jill_line),
-        SceneLine("fallback_3", customer, portrait, "neutral", closing),
+        closing = fallback_departure(order.customer_id, service_event_id)
+    return local_dialogue.reaction(
+        order, result, service_event_id, scene_id, agent_fallback=(decision, closing),
     )
-    return ScenePackage(scene_id, lines)
 
 
 def fallback_topic_label(
@@ -324,45 +302,18 @@ def fallback_decision_prompt(
     return f"{topic}，你准备怎么处理？"
 
 
-def fallback_departure(
-    customer: str, topic: str, personal_stake: str | None,
-    event_id: int = 0,
-) -> str:
-    """End the beat with a short, character-specific departure.
+_DEPARTURES = {
+    "alma": ("留着回去再算吧。晚安。", "我得走了，免得又开工。", "回去再核对一遍。明天见，Jill。"),
+    "sei": ("我先走了。你回去也小心。", "嗯。回去路上我再想想。", "谢谢你听我说。明天见。"),
+    "dorothy": ("下次再告诉你！拜拜！", "让我卖个关子。晚安，亲爱的！", "我得溜啦！下回换你讲。"),
+    "stella": ("容我回去再想想。晚安。", "今天就谈到这里吧。多谢。", "我心里有数了。告辞，Jill。"),
+    "dana": ("剩下的明天再说！收工！", "我去后面看看。辛苦啦！", "好了，留点话明天聊！"),
+}
 
-    The event id is part of the durable scene identity, so selecting among
-    a few equivalent closers is deterministic while preventing every day
-    from ending with the same stock sentence.
-    """
 
-    variants = {
-        "alma": (
-            "我先走了，明早的安排我再算一遍。",
-            "我先走了，明早的路线我回去再捋捋。",
-            "我先走了，见面的事我今晚再确认。",
-        ),
-        "sei": (
-            "我先走了，今晚把路线重新排一下。",
-            "我先走了，接人的时间我再核对一遍。",
-            "我先走了，明早出发前我还得想想。",
-        ),
-        "dorothy": (
-            "我先走了，约见的时间我再确认一下。",
-            "我先走了，等对方回信再决定。",
-            "我先走了，这个约见我得重新排时间。",
-        ),
-        "stella": (
-            "我先走了，这件事我回去再想想。",
-            "我先走了，明天再看要不要开口。",
-            "我先走了，今晚先把这件事捋清楚。",
-        ),
-        "dana": (
-            "我先走了，今晚的安排我回去再想想。",
-            "我先走了，剩下的事明天再处理。",
-            "我先走了，回去把时间重新排一下。",
-        ),
-    }
-    choices = variants.get(customer, variants["dana"])
+def fallback_departure(customer: str, event_id: int) -> str:
+    """Old scenes with no exchange still get a stable, in-character exit."""
+    choices = _DEPARTURES[customer]
     return choices[event_id % len(choices)]
 
 
@@ -415,13 +366,13 @@ def _exchange(
     premise: str,
     speaker: DecisionContext,
     participants: tuple[str, ...],
-    turns: tuple[SceneDirection | str, ...],
+    turns: tuple[SceneDirection | SceneLine, ...],
     *,
     result: ServiceResult | None = None,
     prefix: str = "dialogue",
     private_hint: str = "",
 ) -> tuple[SceneLine, ...]:
-    """Alternate customer and Jill. A literal turn is a rule-owned order."""
+    """Alternate customer and Jill. Literal turns are confirmed callbacks or orders."""
     # Only the speaker sees their recollections. Directions and the transcript are shared.
     speaker_premise = f"{premise} 角色记得：{private_hint}。"[:220] if private_hint else premise
     lines: list[SceneLine] = []
@@ -429,9 +380,11 @@ def _exchange(
     for index, turn in enumerate(turns):
         actor = speaker.actor.agent_id if index % 2 == 0 else "jill"
         expression = "neutral"
-        if isinstance(turn, str):
-            text = turn
-        elif actor == "jill":
+        if isinstance(turn, SceneLine):
+            lines.append(turn)
+            transcript.append(DialogueUtterance(actor, turn.text))
+            continue
+        if actor == "jill":
             player = PlayerDialogueTurnContext(
                 scene_id, index, len(turns), premise, participants, tuple(transcript), result, turn,
             )
@@ -544,10 +497,12 @@ class SceneDialogue:
         event_id = int(event["event_id"])
         customer = narrative.customer(narrative.participants(event))
         order = order or order_for_customer(customer, event_id)
+        recall = event.get("recall")
         if self.experience_mode == "local":
-            return local_dialogue.arrival(
+            scene = local_dialogue.arrival(
                 order, scene_id, reminder=reminder, exchange=off_duty.for_event(event),
             )
+            return local_dialogue.with_recall(scene, recall)
         scene_id = scene_id or f"world_event_{event_id}"
         perspective = narrative.narrative_perspective(event, customer, display_names, current_tick)
 
@@ -575,14 +530,18 @@ class SceneDialogue:
             event_topic=event_topic, personal_stake=personal_stake,
             unresolved_question=unresolved_question,
         )
+        middle = local_dialogue.recall_lines(customer, recall) if recall else (
+            replace(direction, beat="透露事件对自己、关系或今晚选择的实际影响"),
+            replace(direction, beat="Jill 用干涩但具体的观察把谈话接回吧台节奏"),
+        )
         lines = _exchange(
             dialogue, scene_id, premise, customer_decision_context, (customer, "jill"),
             (
                 direction,
-                replace(direction, beat="Jill 抓住事件中的一个词追问，不急着给建议"),
-                replace(direction, beat="透露事件对自己、关系或今晚选择的实际影响"),
-                replace(direction, beat="Jill 用干涩但具体的观察把谈话接回吧台节奏"),
-                order.display_text,
+                SceneLine("dialogue_2", "jill", None, "neutral", recall.prompt) if recall and recall.prompt
+                else replace(direction, beat="Jill 抓住近况中的一个词接话"),
+                *middle,
+                SceneLine("dialogue_5", customer, SPEAKER_PORTRAITS[customer], "neutral", order.display_text),
                 replace(direction, beat="点单打断事件后，Jill 简短确认并留下稍后继续谈的钩子"),
             ),
             private_hint=dialogue_memory_hint(customer_decision_context),
@@ -593,7 +552,7 @@ class SceneDialogue:
         )
         if _repeats_line(generated):
             reason = "repeated_dialogue"
-        elif not scene_mentions_event(generated, perspective.anchor):
+        elif not scene_mentions_event(generated, perspective.anchor, opening_only=bool(recall)):
             reason = "missing_event_anchor"
         else:
             return generated
@@ -623,7 +582,8 @@ class SceneDialogue:
             )
 
         dialogue = _dialogue_provider(engine.provider if engine else None)
-        if self.experience_mode == "local" or engine is None or dialogue is None:
+        if (self.experience_mode == "local" or engine is None or dialogue is None
+                or result.category is ServiceCategory.WRONG):
             return fallback()
         scene_id = scene_id or f"order_result_{service_event_id}"
         participants = (order.customer_id, "jill")
@@ -653,21 +613,24 @@ class SceneDialogue:
             (
                 direction,
                 replace(direction, beat="Jill 用一句短话承认服务结果，再接回顾客刚才提到的事件细节"),
-                replace(direction, beat="回到事件的未解决问题，留下继续营业时可以再谈的具体钩子"),
+                replace(direction, beat="回到事件的未解决问题，补一个细节，让 Jill 接着问。不要先道别"),
             ),
             result=result,
             private_hint=dialogue_memory_hint(customer_decision_context),
         )
-        goodbye = SceneLine(
-            "dialogue_4", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral",
-            exchange.goodbye if exchange else fallback_departure(
-                order.customer_id, event_topic or "", personal_stake, service_event_id,
-            ),
-        )
-        generated = ScenePackage(scene_id, (*lines, goodbye))
-        validate_dialogue_scene_flow(
-            generated, scene_type="service_reaction", customer_id=order.customer_id
-        )
-        if _repeats_line(generated) or (event_topic and not scene_mentions_event(generated, event_topic)):
+        # The scripted departure often answers a specific question. A generated
+        # guest line cannot stand in for that question or for today's event.
+        draft = ScenePackage(scene_id, lines)
+        if event_topic and not scene_mentions_event(draft, event_topic):
             return fallback()
-        return generated
+        customer = order.customer_id
+        if exchange:
+            ending = local_dialogue.ending(customer, exchange.follow_up, exchange.goodbye)
+        else:
+            ending = (SceneLine("departure", customer, SPEAKER_PORTRAITS[customer], "neutral",
+                                fallback_departure(customer, service_event_id)),)
+        generated = replace(draft, lines=(*lines, *ending))
+        validate_dialogue_scene_flow(
+            generated, scene_type="service_reaction", customer_id=customer
+        )
+        return fallback() if _repeats_line(generated) else generated

@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 
-from open_shift import local_dialogue, off_duty, scene_dialogue
+from open_shift import local_dialogue, off_duty, recollections, scene_dialogue
 from open_shift.drinks import AlcoholRequirement, ServiceCategory, ServiceResult, order_for_customer
+from open_shift.store import WorldStore
 
 
 class LocalDialogueTests(unittest.TestCase):
@@ -34,7 +37,7 @@ class LocalDialogueTests(unittest.TestCase):
                                            "beer", "Beer", True)
                     scene = local_dialogue.reaction(order, result, 1, prefix + "_acceptable")
                     self.assertIn("Beer", scene.lines[0].text)
-                    self.assertTrue(scene.lines[-1].text.startswith("我先走了"))
+                    self.assertEqual(scene.lines[-1].line_id, "departure")
                     closings.add(scene.lines[-1].text)
                     self.assertEqual(scene, local_dialogue.reaction(order, result, 99, scene.scene_id))
                 self.assertEqual(len(cards), 1)
@@ -44,6 +47,8 @@ class LocalDialogueTests(unittest.TestCase):
         dialogue = scene_dialogue.SceneDialogue("local", self.fail)
         for kind, variants in off_duty.TOPICS.items():
             for index, voices in enumerate(variants):
+                for field in ("aside", "reply", "follow_up", "goodbye"):
+                    self.assertEqual(len({getattr(v, field) for v in voices.values()}), 4, (kind, index, field))
                 for guest, expected in voices.items():
                     with self.subTest(kind=kind, guest=guest, variant=index):
                         event = {"event_id": 12, "actor_id": guest, "event_type": kind,
@@ -56,8 +61,57 @@ class LocalDialogueTests(unittest.TestCase):
                         result = ServiceResult(base.order_id, guest, ServiceCategory.ACCEPTABLE, "beer", "Beer", True)
                         feedback = dialogue.feedback(scene.order, result, 33, None, None, exchange=off_duty.for_event(event))
                         self.assertEqual([line.text for line in feedback.lines[1:]], [expected.follow_up, expected.goodbye])
-                        self.assertTrue(expected.goodbye.startswith("我先走了"))
+                        self.assertEqual(feedback.lines[-1].line_id, "departure")
                         self.assertNotIn("private", repr(scene))
+
+    def test_each_guest_keeps_their_voice_for_every_service_result(self) -> None:
+        for category in ServiceCategory:
+            reactions = []
+            for guest in ("alma", "sei", "dorothy", "stella", "dana"):
+                order = local_dialogue.arrival(order_for_customer(guest, 1), None).order
+                result = ServiceResult(order.order_id, guest, category, "beer", "Beer", True)
+                scene = local_dialogue.reaction(order, result, 1, "day_5_customer_1_result")
+                self.assertEqual([line.speaker_id for line in scene.lines], [guest, "jill", guest])
+                self.assertEqual(scene.lines[-1].line_id, "departure")
+                if category is ServiceCategory.WRONG:
+                    self.assertIn("不收钱", scene.lines[1].text)
+                    reactions.append(scene.lines[-1].text)
+                else:
+                    self.assertIn("Beer", scene.lines[0].text)
+                    reactions.append(scene.lines[0].text)
+            self.assertEqual(len(set(reactions)), len(reactions), category)
+
+    def test_recall_cues_still_match_their_guests_own_scripts(self) -> None:
+        for guest, entries in recollections._RECALLS.items():
+            for item in entries:
+                with self.subTest(guest=guest, cue=item.cue):
+                    if item.previous == "character_story_stage":
+                        scripts = [scene for arc, stages in off_duty._STORIES.items()
+                                   if arc.startswith(guest + "_") for scene in stages]
+                    else:
+                        scripts = [group[guest] for group in off_duty.TOPICS[item.previous]]
+                    self.assertTrue(any(item.cue in scene.aside for scene in scripts))
+                    self.assertTrue(set(item.today) <= off_duty.TOPICS.keys())
+
+    def test_previous_recall_cannot_seed_itself_or_reuse_older_material(self) -> None:
+        with tempfile.TemporaryDirectory() as root, WorldStore(Path(root) / "world.db") as store:
+            visits = []
+
+            def visit(day, kind, text, *, recall=False):
+                scene = f"day_{day}_customer_1_order"
+                visits.append((day, kind, scene))
+                lines = [{"speaker_id": "sei", "line_id": "visit_order_1", "text": text}]
+                if recall:
+                    lines.append({"speaker_id": "sei", "line_id": "recall_guest", "text": "看不见门"})
+                store.set_meta_record("dialogue_transcript:" + scene, story_day=day, scene_id=scene, lines=lines)
+
+            visit(5, "travelled", "路上哼的曲子")
+            visit(7, "worked", "下班后还在排班", recall=True)
+            self.assertIsNone(recollections.for_visit(store, 9, "sei", "rested", visits))
+            # The visit on day 7 can supply a new fact, the day 5 material was already used.
+            self.assertEqual(recollections.for_visit(store, 10, "sei", "rested", visits).cue, "排班")
+            visit(10, "worked", "今天下班了", recall=True)
+            self.assertIsNone(recollections.for_visit(store, 13, "sei", "rested", visits))
 
     def test_existing_orders_do_not_invent_a_conversation_after_an_upgrade(self) -> None:
         order = order_for_customer("alma", 1)

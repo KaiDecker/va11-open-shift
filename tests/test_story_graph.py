@@ -290,13 +290,12 @@ class DailyStoryGraphTests(unittest.TestCase):
         self.assertNotIn("今晚还真让人碰上了", text)
 
     def test_fallback_departures_vary_by_durable_event_identity(self) -> None:
-        first = scene_dialogue.fallback_departure("alma", "安排", None, 21)
-        repeat = scene_dialogue.fallback_departure("alma", "安排", None, 21)
-        next_day = scene_dialogue.fallback_departure("alma", "安排", None, 22)
+        first = scene_dialogue.fallback_departure("alma", 21)
+        repeat = scene_dialogue.fallback_departure("alma", 21)
+        next_day = scene_dialogue.fallback_departure("alma", 22)
         self.assertEqual(first, repeat)
         self.assertNotEqual(first, next_day)
-        self.assertTrue(first.startswith("我先走了"))
-        self.assertTrue(next_day.startswith("我先走了"))
+        self.assertNotEqual(first, scene_dialogue.fallback_departure("sei", 21))
 
         anchored = scene_dialogue.fallback_scene(
             {
@@ -330,7 +329,7 @@ class DailyStoryGraphTests(unittest.TestCase):
         self.assertNotIn("味道对了", reaction_text)
         self.assertIn("明早见客户的安排", reaction_text)
         self.assertNotIn("市中心交通线路临时调整", reaction_text)
-        self.assertIn("先走了", reaction.lines[-1].text)
+        self.assertEqual(reaction.lines[-1].line_id, "departure")
         self.assertNotIn("回头再聊", reaction_text)
         self.assertLessEqual(max(len(line.text) for line in reaction.lines), 72)
 
@@ -499,24 +498,11 @@ class DailyStoryGraphTests(unittest.TestCase):
             with WorldStore(db_path) as store:
                 self.assertEqual(store.get_meta("break_pending_day_1"), "0")
 
-    def test_stage19_interlude_and_result_closing_use_natural_role_aware_lines(self) -> None:
+    def test_pre_opening_avoids_stock_management_lines(self) -> None:
         pre_opening = WorldSceneService._daily_interlude_scene(1, "pre_opening")
         pre_opening_text = "".join(line.text for line in pre_opening.lines)
         self.assertNotIn("老板我自己", pre_opening_text)
         self.assertNotIn("先把吧台准备好，灯光我来处理", pre_opening_text)
-        self.assertNotIn(
-            "下一轮我会听清楚你的要求",
-            scene_dialogue.result_closing(
-                ServiceResult(
-                    "order-1",
-                    "dana",
-                    ServiceCategory.EXACT,
-                    "beer",
-                    "Beer",
-                    True,
-                )
-            ),
-        )
 
     def test_ready_graph_replays_without_constructing_a_provider(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -624,7 +610,7 @@ class DailyStoryGraphTests(unittest.TestCase):
             self._start_shift(service)
             arrival = self._start_order(service, "local")
             result = service.resolve_order(self._order_request(arrival, "local"))
-            self.assertIn("我先走了", result.scene.lines[-1].text)
+            self.assertEqual(result.scene.lines[-1].line_id, "departure")
             self.assertNotIn("安排", "".join(line.text for line in result.scene.lines))
 
     def _serve_customer(
@@ -1443,7 +1429,7 @@ class DailyStoryGraphTests(unittest.TestCase):
                 SceneLine("line_1", "alma", "sprite_alma", "neutral", "这杯还行。"),
                 SceneLine("line_2", "jill", None, "neutral", "嗯。"),
                 SceneLine("line_3", "alma", "sprite_alma", "neutral", "明早还得再确认一次。"),
-                SceneLine("line_4", "alma", "sprite_alma", "neutral", "我先走了，明早再确认。"),
+                SceneLine("departure", "alma", "sprite_alma", "neutral", "明早再确认吧。晚安，Jill。"),
             ),
         )
         self.assertIs(
@@ -1654,7 +1640,7 @@ class DailyStoryGraphTests(unittest.TestCase):
             self.assertNotIn(perspective.event_topic, text)
             self.assertNotIn("回头再聊", text)
             self.assertNotIn("我先走了，" + perspective.event_topic, text)
-            self.assertTrue(scene.lines[-1].text.startswith("我先走了"))
+            self.assertEqual(scene.lines[-1].line_id, "departure")
             self.assertLessEqual(max(len(line.text) for line in scene.lines), 72)
             self.assertNotRegex(text, r"story_arc_started|goal_id|arc_id")
         self.assertEqual(len(set(rendered)), 3)
@@ -1811,8 +1797,8 @@ class DailyStoryGraphTests(unittest.TestCase):
             _, resolution = self._serve_customer(service, f"{day}-{index}")
             self.assertGreater(resolution.income_delta, 0)
             income += resolution.income_delta
-            if index == 2:
-                self.assertIn("先走了", resolution.scene.lines[-1].text)
+            self.assertEqual(resolution.scene.lines[-1].line_id, "departure")
+            self.assertEqual(resolution.scene.lines[-1].speaker_id, resolution.result.customer_id)
         self._continue_scene(service, f"closing_day_{day}")
         settlement = self._open(service, f"settlement-{day}")
         self.assertEqual(settlement.scene_id, f"settlement_day_{day}")
@@ -1926,6 +1912,77 @@ class DailyStoryGraphTests(unittest.TestCase):
                 self.assertIn("对不起", result.scene.lines[-1].text)
                 text = "".join(line.text for line in (*scene.lines, *result.scene.lines))
                 self.assertNotRegex(text, "Sei|hidden|路线|上完了|promise_broken")
+
+    def test_return_visit_recalls_only_what_the_guest_said_on_a_completed_shift(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            bar = WorldSceneService(path, daily_story_mode=True, experience_mode="local")
+            settlement, _ = self._play_to_settlement(bar)
+            visit = {"event_type": "visited_bar", "actor_id": "dorothy"}
+            with WorldStore(path) as store:
+                self.assertIsNone(story_sources.visit_event(store, 5, visit)["recall"])
+            bar.ack_scene(self._ack(settlement.scene_id, "settle", "continued_in_bar"))
+            with WorldStore(path) as store:
+                def recall(day=5, **changes):
+                    return story_sources.visit_event(store, day, visit | changes)["recall"]
+
+                self.assertIsNone(recall(2))
+                self.assertIn("积水", recall(3).prompt)
+                self.assertIn("积水", recall(6).prompt)
+                self.assertIsNone(recall(7))
+                self.assertIsNone(recall(actor_id="alma"))
+                self.assertIsNone(recall(event_type="worked"))
+
+                scene_id = next(scene for _, guest, _, _, scene in store.recent_visit_sources(5)
+                                if guest == "dorothy")
+                receipt = "dialogue_transcript:" + scene_id
+                original = store.meta_record(receipt)
+                for changes in ({"story_day": 2}, {"scene_id": "other"}, {"lines": None},
+                                {"lines": [{"speaker_id": "jill", "text": "积水"}]},
+                                {"lines": [{"speaker_id": "dorothy", "text": "换个话题。"}]}):
+                    store.set_meta_record(receipt, **(original | changes))
+                    self.assertIsNone(recall(), changes)
+                store.set_meta(receipt, "")
+                self.assertIsNone(recall())
+
+    def test_return_story_survives_reopen_and_does_not_replace_the_order(self) -> None:
+        for mode in ("local", "agent"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "world.sqlite3"
+                bar = WorldSceneService(path, daily_story_mode=True, experience_mode="local")
+                for day in range(1, 5):
+                    settlement, _ = self._play_to_settlement(bar, day)
+                    bar.ack_scene(self._ack(settlement.scene_id, f"settle-{day}", "continued_in_bar"))
+                provider = RecordingProvider()
+
+                def reopen():
+                    return WorldSceneService(path, daily_story_mode=True, experience_mode=mode,
+                                             provider_factory=lambda: provider)
+
+                bar = reopen()
+                self._start_shift(bar, 5)
+                arrival = self._start_order(bar, "back")
+                self.assertEqual(arrival.order.customer_id, "dorothy")
+                self.assertEqual([line.speaker_id for line in arrival.lines[:4]], ["dorothy", "jill"] * 2)
+                self.assertIn("积水", arrival.lines[1].text)
+                self.assertEqual(arrival.lines[2].line_id, "recall_guest")
+                self.assertNotIn("积水", arrival.order.display_text)
+                self.assertIn("凳子", arrival.lines[0].text)
+                if mode == "agent":
+                    self.assertEqual(arrival.lines[-2].text, arrival.order.display_text)
+                    self.assertEqual(provider.player_contexts[-1].transcript[2].text, arrival.lines[2].text)
+                calls = provider.dialogue_calls + provider.player_calls
+                self.assertEqual(self._open(reopen(), "reload"), arrival)
+                self.assertEqual(calls, provider.dialogue_calls + provider.player_calls)
+                request = self._order_request(arrival, "back")
+                result = reopen().resolve_order(request)
+                self.assertEqual(result, reopen().resolve_order(request))
+                self.assertGreater(result.income_delta, 0)
+                self.assertEqual(len(result.scene.lines), 5 if mode == "agent" else 3)
+                self.assertEqual(result.scene.lines[-2].speaker_id, "jill")
+                self.assertIn("认出你", result.scene.lines[-2].text)
+                self.assertIn("小凳子", result.scene.lines[-1].text)
+                self.assertEqual(result.scene.lines[-1].line_id, "departure")
 
     def test_visit_avoids_yesterdays_topic_and_another_guests_topic(self) -> None:
         with tempfile.TemporaryDirectory() as root:
