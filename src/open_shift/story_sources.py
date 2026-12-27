@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Mapping
+from itertools import product
 from typing import Any
 
-from . import narrative
+from . import narrative, off_duty
 from .drinks import VisitPreference
 from .event_schedule import _SCHEDULED_PUBLIC_EVENTS
+from .models import DAY_MINUTES
 from .providers import REST_THRESHOLD
 from .rules import BAR_VISIT_COST
 from .store import WorldStore
@@ -26,7 +28,7 @@ from .world_events import (
 
 _REGULARS = ("alma", "sei", "dorothy", "stella")
 _NARRATIVE_EVENT_TYPES = (
-    *narrative.LIFE_TOPICS, "talked", "bar_visited", "story_arc_resolved", "goal_completed",
+    *off_duty.TOPICS, "talked", "bar_visited", "story_arc_resolved", "goal_completed",
     "public_world_event", "city_event_chain_stage", "character_story_stage",
 )
 _SCHEDULED_DAYS = {
@@ -173,14 +175,18 @@ def _rotation(day: int) -> tuple[str, ...]:
 
 
 def _return_visits(store: WorldStore, day: int) -> tuple[dict[str, Any], ...]:
-    """Use each guest's own latest action. Never seat a bystander from another story."""
-    latest = {}
-    for event in store.iter_events(*narrative.LIFE_TOPICS, newest_first=True):
-        actor = event["actor_id"]
-        if actor in _REGULARS:
-            latest.setdefault(actor, event)
-        if len(latest) == len(_REGULARS):
+    """Choose guests as before, then give each one a recent, less familiar story."""
+    actions = {guest: [] for guest in _REGULARS}
+    now = store.current_tick
+    for event in store.iter_events(*off_duty.TOPICS, newest_first=True):
+        if event["tick"] <= now - DAY_MINUTES:
             break
+        actor = event["actor_id"]
+        # A resolved invitation or promise must not be retold as still pending.
+        payload = event["payload"]
+        due = payload.get("due_tick", payload.get("proposed_tick"))
+        if actor in actions and event["tick"] <= now and (due is None or due > now):
+            actions[actor].append(event)
 
     yesterday = store.served_orders(day - 1)
     agents = {agent.agent_id: agent for agent in store.list_agents()}
@@ -195,9 +201,61 @@ def _return_visits(store: WorldStore, day: int) -> tuple[dict[str, Any], ...]:
         # A night off guarantees the next visit. Rotation breaks ties.
         return customer in yesterday, needs_break, not preference.retry, actor.location != "va11_hall_a"
 
-    seats = [c for c in _rotation(day) if c in latest and c in agents]
+    seats = [c for c in _rotation(day) if actions[c] and c in agents]
     seats.sort(key=priority)
-    return tuple(latest[c] for c in seats[:MAX_DAILY_CUSTOMERS])
+    return _visit_topics(store, day, {c: actions[c] for c in seats[:MAX_DAILY_CUSTOMERS]})
+
+
+class _VisitHistory:
+    """Only preceding completed shifts can influence a visit, even after a restart."""
+
+    def __init__(self, store: WorldStore, day: int) -> None:
+        self.previous: dict[str, str] = {}
+        self.openings: dict[tuple[str, str, int], int] = {}
+        self.exchanges: dict[tuple[str, int], int] = {}
+        for when, guest, kind, index in store.recent_visit_sources(day):
+            self.previous[guest] = kind
+            self.openings[guest, kind, index] = when
+            self.exchanges[kind, index] = when
+
+    def choice(self, event: Mapping[str, Any]) -> tuple[int, int, int]:
+        guest, kind = event["actor_id"], event["event_type"]
+        # Rotate the guest's own words and the reply shared by different guests.
+        return min(
+            (self.openings.get((guest, kind, i), 0), self.exchanges.get((kind, i), 0), i)
+            for i in range(len(off_duty.TOPICS[kind]))
+        )
+
+
+def _visit_topics(
+    store: WorldStore, day: int, actions: dict[str, list[dict[str, Any]]],
+) -> tuple[dict[str, Any], ...]:
+    history = _VisitHistory(store, day)
+    options = []
+    for events in actions.values():
+        # Newest first. Keep just one action per topic for each of the three seats.
+        by_kind = {}
+        for event in events:
+            by_kind.setdefault(event["event_type"], event)
+        options.append(by_kind.values())
+
+    def rank(group: tuple[dict[str, Any], ...]) -> tuple[int, ...]:
+        topics = {e["event_type"] for e in group}
+        repeats = sum(e["event_type"] == history.previous.get(e["actor_id"]) for e in group)
+        lines = [history.choice(e) for e in group]
+        openings = [last for last, _, _ in lines]
+        replies = [last for _, last, _ in lines]
+        return -len(topics), repeats, sum(map(bool, openings)), sum(openings), sum(replies)
+
+    # A guest with just one possible subject should not have to repeat an earlier guest.
+    return min(product(*options), key=rank)
+
+
+def visit_event(store: WorldStore, day: int, event: dict[str, Any]) -> dict[str, Any]:
+    if event["event_type"] not in off_duty.TOPICS:
+        return event
+    _, _, index = _VisitHistory(store, day).choice(event)
+    return {**event, "dialogue_variant": index}
 
 
 def daily_sources(store: WorldStore, day: int) -> tuple[dict[str, Any], ...]:

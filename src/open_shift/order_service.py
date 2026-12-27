@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
-from . import scene_history
+from . import off_duty, scene_history, story_sources
 from .bridge import BridgeError, OrderResolution, ScenePackage
 from .drinks import (
     DrinkOrder, DrinkSubmission, ServiceResult, VisitPreference, daily_order_for_customer,
@@ -26,6 +26,7 @@ class ServedOrder:
     replay: bool
     resolution_input: str
     shift_phase: str
+    exchange: off_duty.Exchange | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,9 +118,9 @@ def commit_order(
         raise ValueError("drink must be an object")
     submission = DrinkSubmission.from_dict(request["drink"])
     drink = submission.to_dict()
-    issued, source_id = scene_history.issued_scene(store, scene_id)
+    issued, source = scene_history.issued_scene(store, scene_id)
     order = issued.order
-    if source_id is None or order is None or order.order_id != order_id:
+    if source is None or order is None or order.order_id != order_id:
         raise KeyError("order_id did not belong to the scene")
     if store.get_meta(f"bridge_ack:{scene_id}") is None:
         raise BridgeError(409, "scene_not_acknowledged", "the order scene must be acknowledged before serving a drink")
@@ -149,7 +150,7 @@ def commit_order(
         result = evaluate_service(order, submission)
         income = service_income(result, submission) if daily else 0
         event = {
-            "source_scene_id": scene_id, "source_event_id": source_id, "order": order.to_dict(),
+            "source_scene_id": scene_id, "source_event_id": source["event_id"], "order": order.to_dict(),
             "drink": drink, "result": result.to_dict(),
         }
         response_id = None
@@ -158,6 +159,9 @@ def commit_order(
             if target.scene is None or target.service_category != result.category:
                 raise ValueError("selected daily result branch was invalid")
             response_id = target.scene.scene_id
+            source = story_sources.visit_event(store, daily.graph.day_index, source)
+            if "dialogue_variant" in source:
+                event["dialogue_variant"] = source["dialogue_variant"]
             event.update(
                 source_event_id=daily.graph.source_event_id(daily.arrival),
                 story_day=daily.graph.day_index, story_node_id=target.node_id, income_delta=income,
@@ -168,10 +172,12 @@ def commit_order(
             daily.advance(store, order_id, event_id, target, income)
             record["income_delta"] = income
 
-    fallback = dialogue.feedback(order, result, event_id, response_id, topic)
+    # Older local arrivals used the day rotation even when a life event was recorded.
+    exchange = None if issued.lines[0].line_id == "local_order_1" else off_duty.for_event(source)
+    fallback = dialogue.feedback(order, result, event_id, response_id, topic, exchange=exchange)
     served = ServedOrder(
         order, event_id, OrderResolution(result, fallback, income), topic,
-        replay=False, resolution_input=resolution_input, shift_phase=phase,
+        replay=False, resolution_input=resolution_input, shift_phase=phase, exchange=exchange,
     )
     _save_receipt(store, served, record)
     return served

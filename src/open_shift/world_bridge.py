@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import event_ledger, narrative, scene_dialogue, scene_history, shift_flow, story_sources
+from . import event_ledger, narrative, off_duty, scene_dialogue, scene_history, shift_flow, story_sources
 from .bridge import (
     BridgeError,
     OrderResolution,
@@ -269,6 +269,7 @@ class WorldSceneService:
         used_flavors: set[str] = set()
         public_event = story_sources.public_event_for_day(store, day_index)
         for index, event in enumerate(events, start=1):
+            event = story_sources.visit_event(store, day_index, event)
             event = story_sources.with_public_context(event, public_event)
             shift_phase = customer_phase(index)
             prefix = f"day_{day_index}_customer_{index}"
@@ -276,6 +277,7 @@ class WorldSceneService:
             customer = narrative.customer(narrative.participants(event))
             perspective = narrative.narrative_perspective(event, customer, display_names, source_tick)
             topic = perspective.event_topic
+            exchange = off_duty.for_event(event)
             order = daily_order_for_customer(customer, event_id, day_index, used_flavors)
             used_flavors.add(order.preference_tags[0])
             arrival = self._dialogue.arrival(
@@ -297,7 +299,7 @@ class WorldSceneService:
                 result = self._candidate_result(order, category)
                 reaction = self._dialogue.reaction(
                     order, result, event_id, source_tick, engine,
-                    scene_id=result_id, shift_phase=shift_phase, event_topic=topic,
+                    scene_id=result_id, shift_phase=shift_phase, event_topic=topic, exchange=exchange,
                     personal_stake=perspective.personal_stake,
                     unresolved_question=perspective.unresolved_question,
                 )
@@ -559,7 +561,7 @@ class WorldSceneService:
                 pass
         # The first guest may be bringing a private conversation or a broken promise.
         event = story_sources.public_event_for_day(store, day) if self.experience_mode == "agent" else None
-        if event is None:
+        if event is None or event["payload"].get("stage_day", day) != day:
             scene = scene_dialogue.local_pre_opening_scene(day)
             if self.experience_mode == "agent":
                 scene = replace(scene, scene_id=f"pre_opening_day_{day}")
@@ -641,9 +643,8 @@ class WorldSceneService:
         order, reminder = visit_order(store, graph, node)
         if reminder and self.experience_mode == "agent":
             order = replace(order, display_text=reminder + order.display_text)
-        event = story_sources.with_public_context(
-            self._find_event(store, event_id), story_sources.public_event_for_day(store, day)
-        )
+        event = story_sources.visit_event(store, day, self._find_event(store, event_id))
+        event = story_sources.with_public_context(event, story_sources.public_event_for_day(store, day))
         names = {agent.agent_id: agent.display_name for agent in store.list_agents()}
         try:
             engine = None if self.experience_mode == "local" else self._engine(store, self.provider_factory())
@@ -704,9 +705,14 @@ class WorldSceneService:
         if receipt.get("scene") and order_id.endswith("_local") == (self.experience_mode == "local"):
             return ScenePackage.from_dict(receipt["scene"]), event_id
         served = self._find_event(store, event_id)["payload"]
+        source_id = served.get("source_event_id")
+        source = store.get_event(source_id) if isinstance(source_id, int) else None
+        if source:
+            source["dialogue_variant"] = served.get("dialogue_variant", 0)
         scene = self._dialogue.feedback(
             DrinkOrder.from_dict(served["order"]), ServiceResult.from_dict(served["result"]),
             event_id, draft.scene_id, node.topic,
+            exchange=off_duty.for_event(source),
         )
         return scene, event_id
 
@@ -912,12 +918,16 @@ class WorldSceneService:
             started = monotonic_seconds()
             try:
                 topic = narrative.short_event_topic(served.topic) if daily else None
+                question = f"{topic}接下来会怎样？" if daily else None
+                if served.exchange:
+                    question = f"{question or ''}{served.exchange.follow_up}"
                 scene = self._dialogue.reaction(
                     served.order, result, served.event_id, store.current_tick,
                     self._engine(store, self.provider_factory()),
                     scene_id=resolution.scene.scene_id, event_topic=served.topic, shift_phase=served.shift_phase,
                     personal_stake=f"{topic}仍影响{served.order.customer_id}今晚的选择" if daily else None,
-                    unresolved_question=f"{topic}接下来会怎样" if daily else None,
+                    unresolved_question=question,
+                    exchange=served.exchange,
                 )
             except Exception as exc:
                 self._report_error("selected result provider fallback" if daily else "drink reaction generation", exc)

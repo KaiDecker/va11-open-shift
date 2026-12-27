@@ -54,14 +54,16 @@ class RecordingProvider:
     ) -> DialogueLineDraft:
         self.dialogue_calls += 1
         self.dialogue_contexts.append(context)
-        return DialogueLineDraft("neutral", f"{self._anchor(context)}这件事今晚得说清楚。")
+        beat = "这件事今晚得说清楚。" if context.turn_index == 0 else "我还没拿定主意。"
+        return DialogueLineDraft("neutral", f"{self._anchor(context)}，{beat}")
 
     def generate_player_dialogue_line(
         self, context: PlayerDialogueTurnContext
     ) -> DialogueLineDraft:
         self.player_calls += 1
         self.player_contexts.append(context)
-        return DialogueLineDraft("neutral", f"{self._anchor(context)}？你接着说。")
+        beat = {1: "你接着说。", 3: "你想怎么做？", 5: "慢慢想，我先调酒。"}[context.turn_index]
+        return DialogueLineDraft("neutral", f"{self._anchor(context)}？{beat}")
 
     @staticmethod
     def _anchor(context: DialogueTurnContext | PlayerDialogueTurnContext) -> str:
@@ -1880,18 +1882,102 @@ class DailyStoryGraphTests(unittest.TestCase):
                 store.update_agent(alma)
                 self.assertEqual(service.prepare_daily_story_skeleton(5), graph)
 
-    def test_private_action_gives_the_customer_a_topic_without_naming_bystanders(self) -> None:
-        event = {"event_id": 9, "event_type": "promise_broken", "actor_id": "alma", "target_id": "sei",
-                 "payload": {"commitment_id": 42, "private_details": "hidden"}}
-        names = {"alma": "Alma", "sei": "Sei"}
-        scene = scene_dialogue.fallback_scene(event, names, DAY_MINUTES)
-        result = WorldSceneService._candidate_result(scene.order, ServiceCategory.EXACT)
-        reaction = scene_dialogue.fallback_reaction(
-            scene.order, result, 15, event_topic=narrative.perspective_for_event(event, names, DAY_MINUTES).event_topic,
-        )
-        self.assertIn("没做到", scene.lines[0].text)
-        self.assertIn("补救", reaction.lines[1].text)
-        self.assertNotRegex("".join(line.text for line in (*scene.lines, *reaction.lines)), "Sei|hidden|路线|42")
+    def test_guest_finishes_the_issued_story_after_restart_even_if_later_events_arrive(self) -> None:
+        class RepeatingProvider(RecordingProvider):
+            def generate_dialogue_line(self, context):
+                end = "。" if context.turn_index else "！"
+                return DialogueLineDraft("neutral", "答应别人的事，我没做到" + end)
+
+        for mode in ("local", "agent"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "world.sqlite3"
+                with WorldStore(path) as store:
+                    create_demo_world(store, MockProvider())
+                    store.set_meta("current_story_day", 5)
+                    store.set_meta("last_completed_story_day", 4)
+                    now = 4 * DAY_MINUTES
+                    store.set_current_tick(now)
+                    store.append_event(now - 10, "promise_broken", "alma", "sei", {"summary": "hidden"})
+                    store.append_event(now - 9, "worked", "sei")
+                    store.append_event(now - 8, "message_sent", "dorothy")
+                    store.append_event(now - 7, "promise_made", "alma", "sei", {"due_tick": now - 1})
+
+                def reopen():
+                    return WorldSceneService(path, daily_story_mode=True, experience_mode=mode,
+                                             provider_factory=RepeatingProvider)
+
+                bar = reopen()
+                self._start_shift(bar, 5)
+                scene = self._start_order(bar, "promise")
+                self.assertEqual(scene.order.customer_id, "alma")
+                self.assertIn("没做到", scene.lines[0].text)
+                with WorldStore(path) as store:
+                    store.append_event(now, "worked", "alma")
+                    if mode == "agent":
+                        # This provider repeats its first reply. The scene should fall back once.
+                        receipt = next(store.iter_events("dialogue_validation_fallback"))
+                        self.assertEqual(receipt["payload"]["reason"], "repeated_dialogue")
+                resumed = reopen()
+                self.assertEqual(self._open(resumed, "again"), scene)
+                request = self._order_request(scene, "promise")
+                result = resumed.resolve_order(request)
+                self.assertEqual(reopen().resolve_order(request), result)
+                self.assertIn("补救", result.scene.lines[1].text)
+                self.assertIn("对不起", result.scene.lines[-1].text)
+                text = "".join(line.text for line in (*scene.lines, *result.scene.lines))
+                self.assertNotRegex(text, "Sei|hidden|路线|上完了|promise_broken")
+
+    def test_visit_avoids_yesterdays_topic_and_another_guests_topic(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            with WorldStore(path) as store:
+                create_demo_world(store, MockProvider())
+                store.set_meta("current_story_day", 5)
+                store.set_meta("last_completed_story_day", 4)
+                now = 4 * DAY_MINUTES
+                store.set_current_tick(now)
+                for guest in ("alma", "sei", "dorothy"):
+                    store.append_event(now, "worked", guest)
+            service = WorldSceneService(path, daily_story_mode=True, experience_mode="local")
+            scene, _ = self._play_to_settlement(service, 5)
+            service.ack_scene(self._ack(scene.scene_id, "settle", "continued_in_bar"))
+            with WorldStore(path) as store:
+                options = {
+                    guest: [dict(actor_id=guest, event_type=kind, tick=store.current_tick)
+                            for kind in ("worked", "message_sent", "rested")]
+                    for guest in ("alma", "sei")
+                }
+                choices = story_sources._visit_topics(store, 6, options)
+                self.assertEqual([event["event_type"] for event in choices], ["message_sent", "rested"])
+                # The second guest cannot switch. The first can still tell another story.
+                options["sei"] = [options["sei"][1]]
+                choices = story_sources._visit_topics(store, 6, options)
+                self.assertEqual([event["event_type"] for event in choices], ["rested", "message_sent"])
+                # If work is the only real option, tell a different part of it.
+                work = options["alma"][0]
+                self.assertEqual(story_sources.visit_event(store, 5, work)["dialogue_variant"], 0)
+                self.assertEqual(story_sources.visit_event(store, 6, work)["dialogue_variant"], 1)
+
+    def test_first_shift_and_stale_news_have_distinct_opening_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            service = WorldSceneService(path, daily_story_mode=True, experience_mode="local")
+            self._start_shift(service)
+            first = self._start_order(service, "files")
+            self.assertIn("客户的资料", first.lines[0].text)
+            result = service.resolve_order(self._order_request(first, "files"))
+            self.assertIn("客户", result.scene.lines[1].text)
+            self.assertIn("信", result.scene.lines[-1].text)
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            with WorldStore(path) as store:
+                store.set_meta("current_story_day", 13)
+            service = WorldSceneService(path, daily_story_mode=True)
+            self._start_shift(service, 13)
+            with WorldStore(path) as store:
+                lines = store.meta_record("bridge_scene_payload:pre_opening_day_13")["lines"]
+                self.assertNotIn("旧城区电力检查结束", "".join(line["text"] for line in lines))
 
     def test_unscripted_visits_wait_for_settlement_and_survive_reopening(self) -> None:
         plans = []

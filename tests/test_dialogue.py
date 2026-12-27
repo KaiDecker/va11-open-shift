@@ -195,7 +195,8 @@ class RecordingDialogueProvider:
         self.player_contexts.append(context)
         if self.fail:
             raise RuntimeError("synthetic player dialogue failure")
-        return DialogueLineDraft("neutral", f"{self._anchor(context)}？你接着说。")
+        reply = {1: "你接着说。", 3: "你怎么看？", 5: "等我调完再听你说。"}[context.turn_index]
+        return DialogueLineDraft("neutral", f"{self._anchor(context)}？{reply}")
 
     @staticmethod
     def _anchor(context: DialogueTurnContext | PlayerDialogueTurnContext) -> str:

@@ -22,15 +22,15 @@ def record_scene(
     store.set_meta_record(f"bridge_scene_payload:{scene.scene_id}", **payload)
 
 
-def issued_scene(store: WorldStore, scene_id: str) -> tuple[ScenePackage, int | None]:
+def issued_scene(store: WorldStore, scene_id: str) -> tuple[ScenePackage, dict[str, Any] | None]:
     issued = store.get_meta(f"bridge_scene:{scene_id}")
     source = None
     if issued != "ambient":
         try:
-            source = int(issued or "")
+            source = store.get_event(int(issued or ""))
         except ValueError:
             raise KeyError("scene_id was not issued by the bridge") from None
-        if store.get_event(source) is None:
+        if source is None:
             raise KeyError("scene_id was not issued by the bridge")
     payload = store.get_meta(f"bridge_scene_payload:{scene_id}")
     if payload is None:
@@ -68,14 +68,18 @@ def record_request(store: WorldStore, kind: Literal["ack", "order"], request: Ma
         store.set_meta(key, encoded)
 
 
-def remember_dialogue(store: WorldStore, scene: ScenePackage, source_event_id: int) -> None:
+def remember_dialogue(store: WorldStore, scene: ScenePackage, source: Mapping[str, Any] | int) -> None:
     """Only real conversations create memories. Jill does not own an agent memory."""
     is_customer = scene.order is not None or "_customer_" in scene.scene_id
     if not scene.lines or (not is_customer and not all(line.line_id.startswith("dialogue_") for line in scene.lines)):
         return
     speakers = tuple(dict.fromkeys(line.speaker_id for line in scene.lines if line.speaker_id))
-    source = store.get_event(source_event_id)
-    present = source["payload"].get("participants", ()) if source else ()
+    if isinstance(source, int):
+        source = store.get_event(source)
+        if source is None:
+            raise KeyError("dialogue source event was missing")
+    source_event_id = source["event_id"]
+    present = source["payload"].get("participants", ())
     if not isinstance(present, (list, tuple)):
         present = ()
     participants = list(dict.fromkeys(

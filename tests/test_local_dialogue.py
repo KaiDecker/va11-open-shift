@@ -3,14 +3,14 @@ from __future__ import annotations
 import unittest
 from dataclasses import replace
 
-from open_shift import local_dialogue
+from open_shift import local_dialogue, off_duty, scene_dialogue
 from open_shift.drinks import AlcoholRequirement, ServiceCategory, ServiceResult, order_for_customer
 
 
 class LocalDialogueTests(unittest.TestCase):
     def test_openings_vary_but_replay_with_the_same_speakers(self) -> None:
-        openings = [local_dialogue.opening(day) for day in range(1, 8)]
-        self.assertEqual(len({s.lines[0].text for s in openings}), 7)
+        openings = [local_dialogue.opening(day) for day in range(1, 21)]
+        self.assertEqual(len({s.lines[0].text for s in openings}), 20)
         for day, scene in enumerate(openings, 1):
             self.assertEqual(scene, local_dialogue.opening(day))
             self.assertEqual([line.speaker_id for line in scene.lines], ["dana", "jill"] * 2)
@@ -39,6 +39,25 @@ class LocalDialogueTests(unittest.TestCase):
                     self.assertEqual(scene, local_dialogue.reaction(order, result, 99, scene.scene_id))
                 self.assertEqual(len(cards), 1)
                 self.assertEqual([len(group) for group in (setups, replies, closings)], [5, 5, 5])
+
+    def test_every_action_keeps_the_order_card_and_finishes_its_own_conversation(self) -> None:
+        dialogue = scene_dialogue.SceneDialogue("local", self.fail)
+        for kind, variants in off_duty.TOPICS.items():
+            for index, voices in enumerate(variants):
+                for guest, expected in voices.items():
+                    with self.subTest(kind=kind, guest=guest, variant=index):
+                        event = {"event_id": 12, "actor_id": guest, "event_type": kind,
+                                 "dialogue_variant": index, "payload": {"summary": "private"}}
+                        base = order_for_customer(guest, 12)
+                        scene = dialogue.arrival(event, {}, 0, None, order=base, reminder="上次没喝成。")
+                        self.assertEqual(scene.order, local_dialogue.arrival(base, None).order)
+                        self.assertEqual(scene.lines[0].text, expected.aside + "上次没喝成。" + scene.order.display_text)
+                        self.assertEqual(scene.lines[1].text, expected.reply)
+                        result = ServiceResult(base.order_id, guest, ServiceCategory.ACCEPTABLE, "beer", "Beer", True)
+                        feedback = dialogue.feedback(scene.order, result, 33, None, None, exchange=off_duty.for_event(event))
+                        self.assertEqual([line.text for line in feedback.lines[1:]], [expected.follow_up, expected.goodbye])
+                        self.assertTrue(expected.goodbye.startswith("我先走了"))
+                        self.assertNotIn("private", repr(scene))
 
     def test_existing_orders_do_not_invent_a_conversation_after_an_upgrade(self) -> None:
         order = order_for_customer("alma", 1)

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping, cast
 
-from . import local_dialogue, narrative
+from . import local_dialogue, narrative, off_duty
 from .bridge import SPEAKER_PORTRAITS, SceneLine, ScenePackage
 from .dialogue import (
     DialogueTurnContext,
@@ -59,45 +60,31 @@ def validate_dialogue_scene_flow(
 def event_anchor_terms(event_topic: str) -> tuple[str, ...]:
     """Return concrete two-character terms usable as dialogue anchors."""
 
-    terms: list[str] = []
-    current = ""
-    def add_run(value: str) -> None:
-        # Short n-grams let a natural paraphrase keep an anchor without
-        # requiring the provider to repeat the whole premise verbatim.
-        for size in (4, 3, 2):
-            terms.extend(value[index : index + size] for index in range(len(value) - size + 1))
-
-    for character in event_topic:
-        if "\u4e00" <= character <= "\u9fff":
-            current += character
-            continue
-        if len(current) >= 2:
-            add_run(current)
-        current = ""
-    if len(current) >= 2:
-        add_run(current)
     ignored = {
-        "具体",
-        "事情",
-        "安排",
-        "影响",
-        "今晚",
-        "正在",
-        "来到",
-        "酒吧",
-        "城市",
-        "顾客",
-        "角色",
-        "需要",
-        "必须",
-        "这件",
-        "一个",
-        "不能",
-        "今晚",
-        "个人",
-        "具体",
+        "具体", "事情", "安排", "影响", "今晚", "正在", "来到", "酒吧", "城市",
+        "顾客", "角色", "需要", "必须", "这件", "一个", "不能", "个人",
     }
+    terms = (
+        run[i:i + size]
+        for run in re.findall(r"[\u4e00-\u9fff]{2,}", event_topic)
+        for size in (4, 3, 2)
+        for i in range(len(run) - size + 1)
+    )
     return tuple(dict.fromkeys(term for term in terms if term not in ignored))
+
+
+def _repeats_line(scene: ScenePackage) -> bool:
+    """Do not accept the same speech twice with different punctuation."""
+    seen = set()
+    for line in scene.lines:
+        text = "".join(c for c in line.text.casefold() if c.isalnum())
+        if len(text) < 4:
+            continue
+        key = line.speaker_id, text
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
 
 
 def scene_mentions_event(scene: ScenePackage, event_topic: str) -> bool:
@@ -176,54 +163,24 @@ def fallback_scene(
     perspective: narrative.NarrativePerspective | None = None,
 ) -> ScenePackage:
     event_id = int(event["event_id"])
-    participants = narrative.participants(event)
-    customer = narrative.customer(participants)
+    customer = narrative.customer(narrative.participants(event))
     order = order or order_for_customer(customer, event_id)
-    perspective = perspective or (
-        narrative.perspective_for_event(event, display_names, current_tick)
-        if event_topic is None
-        else None
-    )
-    topic = (
-        perspective.short_topic
-        if perspective is not None
-        else narrative.short_event_topic(event_topic)
-    )
-    event_opening = (
-        perspective.event_topic
-        if perspective is not None
-        else (
-            f"我过来时也听见有人提到{topic}。"
-            if event_topic
-            else "刚才路上听到点事，我想找个人聊聊。"
+    exchange = off_duty.for_event(event)
+    if exchange:
+        opening, reply = exchange.aside, exchange.reply
+    else:
+        if perspective is None and event_topic is None:
+            perspective = narrative.perspective_for_event(event, display_names, current_tick)
+        topic = perspective.short_topic if perspective else narrative.short_event_topic(event_topic)
+        opening = narrative.short_event_topic(
+            perspective.event_topic if perspective else f"我过来时也听见有人提到{topic}。", 72,
         )
-    )
-    event_opening = narrative.short_event_topic(event_opening, 72)
-    reply = arrival_jill_line(customer, topic)
-    if event.get("event_type") in narrative.LIFE_TOPICS and event.get("actor_id") == customer:
-        reply = narrative.LIFE_TOPICS[event["event_type"]][1]
+        reply = arrival_jill_line(customer, topic)
+    portrait = SPEAKER_PORTRAITS[customer]
     lines = (
-        SceneLine(
-            "fallback_1",
-            customer,
-            SPEAKER_PORTRAITS[customer],
-            "neutral",
-            event_opening,
-        ),
-        SceneLine(
-            "fallback_2",
-            "jill",
-            None,
-            "neutral",
-            reply,
-        ),
-        SceneLine(
-            "fallback_3",
-            customer,
-            SPEAKER_PORTRAITS[customer],
-            "neutral",
-            order.display_text,
-        ),
+        SceneLine("fallback_1", customer, portrait, "neutral", opening),
+        SceneLine("fallback_2", "jill", None, "neutral", reply),
+        SceneLine("fallback_3", customer, portrait, "neutral", order.display_text),
     )
     return ScenePackage(scene_id or f"world_event_{event_id}", lines, order=order)
 
@@ -277,10 +234,6 @@ def result_premise(
     return " ".join(premise.split())[:240].rstrip()
 
 
-# Graphs persist the spoken topic. Only use the matching follow-up for known lines.
-_LIFE_QUESTIONS = {line: question for line, _, question in narrative.LIFE_TOPICS.values()}
-
-
 def fallback_reaction(
     order: DrinkOrder,
     result: ServiceResult,
@@ -290,49 +243,36 @@ def fallback_reaction(
     event_topic: str | None = None,
     personal_stake: str | None = None,
     unresolved_question: str | None = None,
+    exchange: off_duty.Exchange | None = None,
 ) -> ScenePackage:
-    # Fallbacks are user-visible dialogue too. Keep a concise topic and
-    # an actual choice instead of repeating the complete event premise.
-    topic = fallback_topic_label(
-        order.customer_id, event_topic, unresolved_question
-    )
-    decision = fallback_decision_prompt(
-        order.customer_id, topic, personal_stake, unresolved_question
-    )
+    scene_id = scene_id or f"order_result_{service_event_id}"
+    if result.category is ServiceCategory.WRONG:
+        return local_dialogue.reaction(order, result, service_event_id, scene_id)
+    if exchange:
+        decision, closing = exchange.follow_up, exchange.goodbye
+    else:
+        topic = fallback_topic_label(order.customer_id, event_topic, unresolved_question)
+        decision = fallback_decision_prompt(order.customer_id, topic, personal_stake, unresolved_question)
+        closing = fallback_departure(order.customer_id, topic, personal_stake, service_event_id)
     opening = {
         ServiceCategory.EXACT: f"这杯{result.beverage_name}正合适。",
         ServiceCategory.ACCEPTABLE: f"{result.beverage_name}？和我点的不一样，不过可以试试。",
-        ServiceCategory.WRONG: local_dialogue.wrong_drink_line(order, result),
         ServiceCategory.SPECIAL: f"加大杯的{result.beverage_name}？今天这么大方？",
     }[result.category]
     jill_prefix = {
         ServiceCategory.EXACT: "那就好。",
         ServiceCategory.ACCEPTABLE: "先喝一口。",
-        ServiceCategory.WRONG: "抱歉，这杯不收钱。",
         ServiceCategory.SPECIAL: "杯子大了。",
     }[result.category]
     jill_line = f"{jill_prefix}{decision}"
-    closing = fallback_departure(
-        order.customer_id, topic, personal_stake, service_event_id
-    )
+    customer = order.customer_id
+    portrait = SPEAKER_PORTRAITS[customer]
     lines = (
-        SceneLine(
-            "fallback_1",
-            order.customer_id,
-            SPEAKER_PORTRAITS[order.customer_id],
-            "neutral",
-            opening,
-        ),
+        SceneLine("fallback_1", customer, portrait, "neutral", opening),
         SceneLine("fallback_2", "jill", None, "neutral", jill_line),
-        SceneLine(
-            "fallback_3",
-            order.customer_id,
-            SPEAKER_PORTRAITS[order.customer_id],
-            "neutral",
-            closing,
-        ),
+        SceneLine("fallback_3", customer, portrait, "neutral", closing),
     )
-    return ScenePackage(scene_id or f"order_result_{service_event_id}", lines)
+    return ScenePackage(scene_id, lines)
 
 
 def fallback_topic_label(
@@ -340,8 +280,6 @@ def fallback_topic_label(
 ) -> str:
     """Reduce an event premise to the noun phrase people actually say."""
 
-    if event_topic in _LIFE_QUESTIONS:
-        return event_topic
     source = f"{event_topic or ''} {unresolved_question or ''}"
     if customer == "alma":
         if "客户" in source or "路线" in source or "交通" in source:
@@ -370,8 +308,6 @@ def fallback_decision_prompt(
 ) -> str:
     """Phrase the unresolved choice without echoing the full premise."""
 
-    if topic in _LIFE_QUESTIONS:
-        return _LIFE_QUESTIONS[topic]
     source = f"{personal_stake or ''} {unresolved_question or ''}"
     if customer == "alma":
         if "客户" in source or "路线" in source or "交通" in source:
@@ -427,8 +363,6 @@ def fallback_departure(
         ),
     }
     choices = variants.get(customer, variants["dana"])
-    if topic in _LIFE_QUESTIONS:
-        choices = ("我先走了，Jill。下次来再告诉你。", "我先走了。谢谢你听我唠叨。", "我先走了，路上再想想。")
     return choices[event_id % len(choices)]
 
 
@@ -526,12 +460,16 @@ class SceneDialogue:
 
     def feedback(
         self, order: DrinkOrder, result: ServiceResult, event_id: int,
-        scene_id: str | None, topic: str | None,
+        scene_id: str | None, topic: str | None, *, exchange: off_duty.Exchange | None = None,
+        personal_stake: str | None = None, unresolved_question: str | None = None,
     ) -> ScenePackage:
-        """Always available, including when a provider fails or a save changes modes."""
+        """The same response is available before a network call and after a failed one."""
         if self.experience_mode == "local":
-            return local_dialogue.reaction(order, result, event_id, scene_id)
-        return fallback_reaction(order, result, event_id, scene_id=scene_id, event_topic=topic)
+            return local_dialogue.reaction(order, result, event_id, scene_id, exchange=exchange)
+        return fallback_reaction(
+            order, result, event_id, scene_id=scene_id, event_topic=topic,
+            personal_stake=personal_stake, unresolved_question=unresolved_question, exchange=exchange,
+        )
 
     def pre_opening(
         self,
@@ -550,25 +488,17 @@ class SceneDialogue:
         event_topic = narrative.event_premise(event, display_names, current_tick)
         event_clause = narrative.concise_event_clause(event, display_names, event_topic)
         scene_id = f"pre_opening_day_{day_index}"
-        fallback = ScenePackage(
-            scene_id,
-            (
-                SceneLine(
-                    "preopen_1",
-                    "dana",
-                    SPEAKER_PORTRAITS["dana"],
-                    "neutral",
-                    f"今天外面都在谈{event_clause}。",
-                ),
-                SceneLine(
-                    "preopen_2",
-                    "jill",
-                    None,
-                    "neutral",
-                    "总会有人来这里把后半段说完。",
-                ),
-            ),
+        openings = (
+            (f"Jill，你看这条消息。{event_clause}。", "看到了。先听听今晚的客人怎么说吧。"),
+            (f"路上听人说，{event_clause}。", "你居然没停下来跟他们聊两句？"),
+            (f"今天的头条是，{event_clause}。", "好吧，今晚大概不用愁冷场了。"),
+            (f"刚才电台在说，{event_clause}。", "难怪刚才门口那么热闹。"),
         )
+        dana, jill = openings[day_index % len(openings)]
+        fallback = ScenePackage(scene_id, (
+            SceneLine("preopen_1", "dana", SPEAKER_PORTRAITS["dana"], "neutral", dana),
+            SceneLine("preopen_2", "jill", None, "neutral", jill),
+        ))
         dialogue = _dialogue_provider(provider)
         if dialogue is None:
             return fallback
@@ -592,7 +522,7 @@ class SceneDialogue:
             )
             generated = ScenePackage(scene_id, lines)
             validate_dialogue_scene_flow(generated, scene_type="pre_opening")
-            if scene_mentions_event(generated, event_topic):
+            if not _repeats_line(generated) and scene_mentions_event(generated, event_topic):
                 return generated
         except Exception as exc:
             self.report_error("pre-opening dialogue generation", exc)
@@ -611,34 +541,24 @@ class SceneDialogue:
         reminder: str = "",
         validation_fallback_reporter: Callable[[str], None] | None = None,
     ) -> ScenePackage:
+        event_id = int(event["event_id"])
+        customer = narrative.customer(narrative.participants(event))
+        order = order or order_for_customer(customer, event_id)
         if self.experience_mode == "local":
-            event_id = int(event["event_id"])
-            customer = narrative.customer(narrative.participants(event))
-            return local_dialogue.arrival(order or order_for_customer(customer, event_id), scene_id, reminder=reminder)
-        dialogue = _dialogue_provider(engine.provider if engine else None)
-        if engine is None or dialogue is None:
-            perspective = narrative.perspective_for_event(event, display_names, current_tick)
+            return local_dialogue.arrival(
+                order, scene_id, reminder=reminder, exchange=off_duty.for_event(event),
+            )
+        scene_id = scene_id or f"world_event_{event_id}"
+        perspective = narrative.narrative_perspective(event, customer, display_names, current_tick)
+
+        def fallback() -> ScenePackage:
             return fallback_scene(
-                event,
-                display_names,
-                current_tick,
-                scene_id=scene_id,
-                order=order,
-                perspective=perspective,
+                event, display_names, current_tick, scene_id=scene_id, order=order, perspective=perspective,
             )
 
-        event_id = int(event["event_id"])
-        scene_id = scene_id or f"world_event_{event_id}"
-        participants = narrative.participants(event)
-        customer = narrative.customer(participants)
-        order = order or order_for_customer(customer, event_id)
-        public_participants = (customer, "jill")
-        # In the original scripts the order is a pause inside a longer
-        # conversation. Keep the generated scene to six short beats so the
-        # event is established before the fixed order line appears.
-        perspective = narrative.narrative_perspective(
-            event, customer, display_names, current_tick
-        )
+        dialogue = _dialogue_provider(engine.provider if engine else None)
+        if engine is None or dialogue is None:
+            return fallback()
         event_topic = perspective.event_topic
         personal_stake = perspective.personal_stake
         unresolved_question = perspective.unresolved_question
@@ -656,7 +576,7 @@ class SceneDialogue:
             unresolved_question=unresolved_question,
         )
         lines = _exchange(
-            dialogue, scene_id, premise, customer_decision_context, public_participants,
+            dialogue, scene_id, premise, customer_decision_context, (customer, "jill"),
             (
                 direction,
                 replace(direction, beat="Jill 抓住事件中的一个词追问，不急着给建议"),
@@ -671,20 +591,15 @@ class SceneDialogue:
         validate_dialogue_scene_flow(
             generated, scene_type="arrival_order", customer_id=customer
         )
-        # A fluent but generic scene is worse than a short local fallback:
-        # the day's event must be audible in at least one displayed line.
-        if not scene_mentions_event(generated, perspective.anchor):
-            if validation_fallback_reporter is not None:
-                validation_fallback_reporter("missing_event_anchor")
-            return fallback_scene(
-                event,
-                display_names,
-                current_tick,
-                scene_id=scene_id,
-                order=order,
-                perspective=perspective,
-            )
-        return generated
+        if _repeats_line(generated):
+            reason = "repeated_dialogue"
+        elif not scene_mentions_event(generated, perspective.anchor):
+            reason = "missing_event_anchor"
+        else:
+            return generated
+        if validation_fallback_reporter is not None:
+            validation_fallback_reporter(reason)
+        return fallback()
 
     def reaction(
         self,
@@ -699,20 +614,17 @@ class SceneDialogue:
         event_topic: str | None = None,
         personal_stake: str | None = None,
         unresolved_question: str | None = None,
+        exchange: off_duty.Exchange | None = None,
     ) -> ScenePackage:
-        if self.experience_mode == "local":
-            return local_dialogue.reaction(order, result, service_event_id, scene_id)
-        dialogue = _dialogue_provider(engine.provider if engine else None)
-        if engine is None or dialogue is None:
-            return fallback_reaction(
-                order,
-                result,
-                service_event_id,
-                scene_id=scene_id,
-                event_topic=event_topic,
-                personal_stake=personal_stake,
-                unresolved_question=unresolved_question,
+        def fallback() -> ScenePackage:
+            return self.feedback(
+                order, result, service_event_id, scene_id, event_topic, exchange=exchange,
+                personal_stake=personal_stake, unresolved_question=unresolved_question,
             )
+
+        dialogue = _dialogue_provider(engine.provider if engine else None)
+        if self.experience_mode == "local" or engine is None or dialogue is None:
+            return fallback()
         scene_id = scene_id or f"order_result_{service_event_id}"
         participants = (order.customer_id, "jill")
         premise = result_premise(
@@ -748,23 +660,14 @@ class SceneDialogue:
         )
         goodbye = SceneLine(
             "dialogue_4", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral",
-            fallback_departure(
-                order.customer_id, event_topic or "",
-                personal_stake, service_event_id,
+            exchange.goodbye if exchange else fallback_departure(
+                order.customer_id, event_topic or "", personal_stake, service_event_id,
             ),
         )
         generated = ScenePackage(scene_id, (*lines, goodbye))
         validate_dialogue_scene_flow(
             generated, scene_type="service_reaction", customer_id=order.customer_id
         )
-        if event_topic and not scene_mentions_event(generated, event_topic):
-            return fallback_reaction(
-                order,
-                result,
-                service_event_id,
-                scene_id=scene_id,
-                event_topic=event_topic,
-                personal_stake=personal_stake,
-                unresolved_question=unresolved_question,
-            )
+        if _repeats_line(generated) or (event_topic and not scene_mentions_event(generated, event_topic)):
+            return fallback()
         return generated

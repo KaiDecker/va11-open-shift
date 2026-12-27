@@ -6,26 +6,10 @@ import re
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from . import off_duty
+
 
 AGENT_IDS = ("dana", "dorothy", "alma", "stella", "sei")
-
-
-# Only the part of an off-duty action that the guest chooses to tell Jill.
-# Keep names, private messages, account balances and simulation ticks out of it.
-LIFE_TOPICS = {
-    "worked": ("今天的班总算上完了。", "辛苦了。坐吧。", "明天还要接活吗？"),
-    "rested": ("今天好好睡了一觉，反倒有点不习惯。", "看来你很需要那一觉。", "今晚打算早点回去吗？"),
-    "travelled": ("今天换了条路走，差点没认出这条街。", "还好你认得招牌。", "回去还走那条路吗？"),
-    "message_sent": ("消息发出去了，才想起还有句话没说。", "先把手机放下吧。", "再发一条，还是等回音？"),
-    "conversation": ("刚才聊天的时候，有句话我没好意思问。", "可以先拿我练练。", "下次见面要问清楚吗？"),
-    "visited_bar": ("今天在酒吧碰到个熟人。", "难怪你一直往那边看。", "下回要一起坐吗？"),
-    "invitation_created": ("我约了人见面，现在倒有点紧张。", "先坐下缓一缓。", "想好见面说什么了吗？"),
-    "invitation_kept": ("今天赴了个约，见了面才发现有好多话想说。", "看来没白去。", "还想再约一次吗？"),
-    "invitation_declined": ("我推掉了一个邀约，心里有点过意不去。", "你也有自己的事嘛。", "要不要另约个时间？"),
-    "promise_made": ("答应帮忙的时候，我倒是挺干脆的。", "现在觉得棘手了？", "想好从哪儿开始了吗？"),
-    "promise_fulfilled": ("答应别人的事总算办完了。", "那今天这杯值得庆祝。", "现在能安心歇会儿了吧？"),
-    "promise_broken": ("答应别人的事，我没做到。", "嗯。我听着呢。", "打算先道歉，还是先想办法补救？"),
-}
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,10 +185,12 @@ def narrative_perspective(
     raw_payload = event.get("payload")
     details = raw_payload if isinstance(raw_payload, Mapping) else event
     event_key = str(details.get("event_key", ""))
-    if event_type in LIFE_TOPICS and event.get("actor_id") == customer:
-        topic, _, question = LIFE_TOPICS[event_type]
-        anchor = short_event_topic(topic, 8)
-        return NarrativePerspective(topic, "我想听听 Jill 的看法。", question, anchor, anchor)
+    exchange = off_duty.for_event(event) if event_type in off_duty.TOPICS else None
+    if exchange and event.get("actor_id") == customer:
+        anchor = short_event_topic(exchange.aside, 12)
+        return NarrativePerspective(
+            exchange.aside, "我想听听 Jill 的看法。", exchange.follow_up, anchor, anchor,
+        )
     if event_type == "character_story_stage":
         facts = clean_story_text(details.get("facts"), "一件还没有说完的事")
         stake = clean_story_text(details.get("stake"), "这件事已经影响到今晚的安排。")

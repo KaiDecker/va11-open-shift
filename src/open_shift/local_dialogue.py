@@ -2,19 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import replace
 
 from .bridge import SPEAKER_PORTRAITS, SceneLine, ScenePackage
 from .drinks import AlcoholRequirement, DrinkOrder, ServiceCategory, ServiceResult
+from .off_duty import Exchange
 from .store import story_day_for_scene
-
-
-@dataclass(frozen=True, slots=True)
-class Exchange:
-    aside: str
-    reply: str
-    follow_up: str
-    goodbye: str
 
 
 # Keep each short conversation together. Never ask for an ingredient or a
@@ -90,6 +83,19 @@ _OPENINGS = (
     ("我给吧台买了盆植物。", "这次是真的？", "当然。你怎么还记得上次那盆？", "我给它浇了三个月的水。"),
     ("你觉得我适合上电台吗？", "你打算聊什么？", "如何经营一家安静的酒吧。", "先试试安静五分钟。"),
     ("谁把日历翻到下个月了？", "我。", "有什么好日子吗？", "发薪日。"),
+    ("Jill，今天我没带零钱。", "怪不得这么安静。", "我换成了这个。", "你往口袋里塞了个铃铛？"),
+    ("还记得那个想来应聘的人吗？", "记得。", "他说他想当老板。", "那你得先把围裙还我。"),
+    ("门口那把伞终于有人来认了。", "挺好。", "但他走的时候又忘了拿。", "那还是老位置吧。"),
+    ("看！硬币又出现了！", "只回来一枚？", "你想看几次魔术？", "照账本看，还差三次。"),
+    ("我们的植物长新叶子了。", "我看见了。", "你昨天是不是跟它说话了？", "只是告诉它上班别迟到。"),
+    ("电台说我试音通过了。", "恭喜。什么节目？", "午夜助眠。", "你没把音量调到零吧？"),
+    ("我把发薪日圈出来了。", "我看见了。", "用的红笔。", "画在日历上就行，别画我手上。"),
+    ("Jill，给这家店写句广告词。", "有酒。", "再多写两个字。", "真的有酒。"),
+    ("你觉得这幅画挂哪儿好？", "背面朝外就行。", "这是我画的你。", "所以我认出了背面。"),
+    ("我好像有点感冒。", "要热水吗？", "想听你说早点回去。", "喝完热水早点回去。"),
+    ("冰块掉地上能跳几次？", "你已经试过了？", "三次。", "拖把在后面。"),
+    ("今天我把钥匙放在最安全的地方了。", "哪儿？", "我也想知道。", "先看看你手里。"),
+    ("有人把一首歌点了六遍。", "我知道。", "你怎么知道？", "你每次都跟着唱错同一句。"),
 )
 
 _TASTES = {"sweet": "甜的", "bitter": "苦的", "sour": "酸的", "spicy": "辣的", "bubbly": "带气泡的"}
@@ -131,8 +137,11 @@ def _request_text(order: DrinkOrder) -> str:
     return f"{request}，{_ALCOHOL[order.alcohol_requirement]}"
 
 
-def arrival(order: DrinkOrder, scene_id: str | None, *, reminder: str = "") -> ScenePackage:
-    exchange = _exchange(order, scene_id)
+def arrival(
+    order: DrinkOrder, scene_id: str | None, *, reminder: str = "", exchange: Exchange | None = None,
+) -> ScenePackage:
+    line_id = "visit_order_1" if exchange else "local_order_1"
+    exchange = exchange or _exchange(order, scene_id)
     customer = order.customer_id
     order = replace(
         order,
@@ -142,7 +151,7 @@ def arrival(order: DrinkOrder, scene_id: str | None, *, reminder: str = "") -> S
     return ScenePackage(
         scene_id or f"local_order_{order.order_id}",
         (
-            SceneLine("local_order_1", customer, SPEAKER_PORTRAITS[customer], "neutral",
+            SceneLine(line_id, customer, SPEAKER_PORTRAITS[customer], "neutral",
                       exchange.aside + reminder + order.display_text),
             SceneLine("local_order_2", "jill", None, "neutral", exchange.reply),
         ),
@@ -161,21 +170,32 @@ def wrong_drink_line(order: DrinkOrder, result: ServiceResult) -> str:
     return f"咦？我刚才要的是{taste}呀。"
 
 
-def reaction(order: DrinkOrder, result: ServiceResult, event_id: int, scene_id: str | None) -> ScenePackage:
+_TASTING = {
+    ServiceCategory.EXACT: ("{drink}！正想喝这个。", "嗯，{drink}。第一口就知道了。", "就是这杯{drink}，谢谢你。"),
+    ServiceCategory.ACCEPTABLE: ("嗯，{drink}。这个味道就对了。", "{drink}？没想到也这么合口味。", "下次可以直接点{drink}了。"),
+    ServiceCategory.SPECIAL: ("这么大一杯{drink}？够我慢慢喝了。", "加大杯的{drink}！得用两只手了。", "这杯{drink}比我想的大多了。"),
+}
+
+
+def reaction(
+    order: DrinkOrder, result: ServiceResult, event_id: int, scene_id: str | None,
+    *, exchange: Exchange | None = None,
+) -> ScenePackage:
     customer = order.customer_id
     if result.category is ServiceCategory.WRONG:
         first = wrong_drink_line(order, result)
         reply, goodbye = "抱歉，这杯不收钱。", "我先走了。下次再来吧。"
     else:
-        exchange = _exchange(order, scene_id)
-        first = {
-            ServiceCategory.EXACT: f"{result.beverage_name}！正想喝这个。",
-            ServiceCategory.ACCEPTABLE: f"嗯，{result.beverage_name}。这个味道就对了。",
-            ServiceCategory.SPECIAL: f"这么大一杯{result.beverage_name}？够我慢慢喝了。",
-        }[result.category]
-        reply, goodbye = exchange.follow_up, exchange.goodbye
-        # Pre-upgrade and agent-mode orders did not include this setup.
-        if order.display_text != _request_text(order):
+        choices = _TASTING[result.category]
+        day = story_day_for_scene(scene_id or "") or 1
+        slot = day + tuple(_EXCHANGES).index(customer)
+        first = choices[slot % len(choices)].format(drink=result.beverage_name)
+        if exchange is None and order.display_text == _request_text(order):
+            exchange = _exchange(order, scene_id)
+        if exchange:
+            reply, goodbye = exchange.follow_up, exchange.goodbye
+        else:
+            # An older order may have no recorded setup.
             reply, goodbye = "合口味就好。", "我先走了，回头见，Jill。"
     portrait = SPEAKER_PORTRAITS[customer]
     return ScenePackage(

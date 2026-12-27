@@ -773,6 +773,24 @@ class WorldStore:
         )
         return tuple((row[0], row[1]) for row in rows)
 
+    def recent_visit_sources(self, day: int) -> Iterator[tuple[int, str, str, int]]:
+        """Completed visits only, excluding drafts and the shift being prepared."""
+        rows = self._conn.execute(
+            """
+            SELECT b.day_index, drink.actor_id, source.event_type,
+                   coalesce(json_extract(drink.payload_json, '$.dialogue_variant'), 0)
+            FROM story_branch_commits AS b
+            JOIN daily_story_progress AS p USING (day_index, generation_version)
+            JOIN events AS drink ON drink.event_id = b.service_event_id
+            JOIN events AS source ON source.event_id = json_extract(drink.payload_json, '$.source_event_id')
+            WHERE b.day_index >= ? AND b.day_index < ? AND p.status = 'completed'
+            ORDER BY b.day_index
+            """,
+            (day - 30, day),
+        )
+        for row in rows:
+            yield row[0], row[1], row[2], row[3]
+
     def served_orders(self, day: int) -> dict[str, str]:
         """Map guests to their requested taste, including after a mode switch."""
         rows = self._conn.execute(
