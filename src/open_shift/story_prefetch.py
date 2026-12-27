@@ -9,7 +9,6 @@ from typing import Any
 
 from .diagnostics import emit_timing, monotonic_seconds
 from .store import WorldStore
-from .story_graph import DailyStoryGraph
 
 
 class StoryPrefetch:
@@ -22,7 +21,7 @@ class StoryPrefetch:
         self._lock = threading.Lock()
         self._workers: dict[int, threading.Thread] = {}
 
-    def start(self, day: int, prepare: Callable[[int], DailyStoryGraph]) -> None:
+    def start(self, day: int, prepare: Callable[[int], int]) -> None:
         with self._lock:
             if day in self._workers:
                 return
@@ -56,17 +55,17 @@ class StoryPrefetch:
         if status == "timeout":
             emit_timing("background_generation_cancel", day=day, reason="wait_timeout", force_cancelled=False)
 
-    def _run(self, day: int, prepare: Callable[[int], DailyStoryGraph]) -> None:
+    def _run(self, day: int, prepare: Callable[[int], int]) -> None:
         started = monotonic_seconds()
         try:
             self._record(day, "running")
             fields: dict[str, Any]
             try:
-                graph = prepare(day)
+                node_count = prepare(day)
                 with WorldStore(self._path) as store:
                     attempt = store.meta_record(f"llm_public_event_attempt:{day}")
                 status = "fallback" if attempt.get("status") == "fallback" else "ready"
-                fields = {"node_count": len(graph.nodes)}
+                fields = {"node_count": node_count}
             except Exception as exc:
                 status = "error"
                 fields = {"error_type": type(exc).__name__}

@@ -199,11 +199,9 @@ def fallback_scene(
         )
     )
     event_opening = narrative.short_event_topic(event_opening, 72)
-    arrival_topic = (
-        perspective.short_topic
-        if perspective is not None
-        else topic
-    )
+    reply = arrival_jill_line(customer, topic)
+    if event.get("event_type") in narrative.LIFE_TOPICS and event.get("actor_id") == customer:
+        reply = narrative.LIFE_TOPICS[event["event_type"]][1]
     lines = (
         SceneLine(
             "fallback_1",
@@ -217,7 +215,7 @@ def fallback_scene(
             "jill",
             None,
             "neutral",
-            arrival_jill_line(customer, arrival_topic),
+            reply,
         ),
         SceneLine(
             "fallback_3",
@@ -279,6 +277,10 @@ def result_premise(
     return " ".join(premise.split())[:240].rstrip()
 
 
+# Graphs persist the spoken topic. Only use the matching follow-up for known lines.
+_LIFE_QUESTIONS = {line: question for line, _, question in narrative.LIFE_TOPICS.values()}
+
+
 def fallback_reaction(
     order: DrinkOrder,
     result: ServiceResult,
@@ -338,6 +340,8 @@ def fallback_topic_label(
 ) -> str:
     """Reduce an event premise to the noun phrase people actually say."""
 
+    if event_topic in _LIFE_QUESTIONS:
+        return event_topic
     source = f"{event_topic or ''} {unresolved_question or ''}"
     if customer == "alma":
         if "客户" in source or "路线" in source or "交通" in source:
@@ -366,6 +370,8 @@ def fallback_decision_prompt(
 ) -> str:
     """Phrase the unresolved choice without echoing the full premise."""
 
+    if topic in _LIFE_QUESTIONS:
+        return _LIFE_QUESTIONS[topic]
     source = f"{personal_stake or ''} {unresolved_question or ''}"
     if customer == "alma":
         if "客户" in source or "路线" in source or "交通" in source:
@@ -421,6 +427,8 @@ def fallback_departure(
         ),
     }
     choices = variants.get(customer, variants["dana"])
+    if topic in _LIFE_QUESTIONS:
+        choices = ("我先走了，Jill。下次来再告诉你。", "我先走了。谢谢你听我唠叨。", "我先走了，路上再想想。")
     return choices[event_id % len(choices)]
 
 
@@ -624,7 +632,7 @@ class SceneDialogue:
         participants = narrative.participants(event)
         customer = narrative.customer(participants)
         order = order or order_for_customer(customer, event_id)
-        public_participants = tuple(dict.fromkeys((*participants, "jill")))
+        public_participants = (customer, "jill")
         # In the original scripts the order is a pause inside a longer
         # conversation. Keep the generated scene to six short beats so the
         # event is established before the fixed order line appears.
@@ -741,7 +749,7 @@ class SceneDialogue:
         goodbye = SceneLine(
             "dialogue_4", order.customer_id, SPEAKER_PORTRAITS[order.customer_id], "neutral",
             fallback_departure(
-                order.customer_id, narrative.short_event_topic(event_topic or ""),
+                order.customer_id, event_topic or "",
                 personal_stake, service_event_id,
             ),
         )

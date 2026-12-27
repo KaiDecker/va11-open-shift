@@ -8,7 +8,7 @@ from typing import Any
 from . import scene_history
 from .bridge import BridgeError
 from .diagnostics import emit_dialogue_transcript
-from .models import DAY_MINUTES
+from .engine import SimulationEngine
 from .store import WorldStore, story_day_for_scene
 from .story_graph import StoryNodeKind
 
@@ -25,11 +25,11 @@ def _settle(store: WorldStore, day: int, *, recovered: bool = False) -> None:
     store.set_meta("last_completed_story_day", day)
     store.set_meta("current_story_day", day + 1)
     store.set_meta("shift_phase", "playing")
-    store.set_current_tick(store.current_tick + DAY_MINUTES)
+    turns = SimulationEngine.advance_shift(store)
     store.append_event(
         store.current_tick, "player_shift_completed", None,
         payload={
-            "story_day": day, "income": income, "next_story_day": day + 1,
+            "story_day": day, "income": income, "next_story_day": day + 1, "agent_turns": turns,
             **({"recovered": True} if recovered else {}),
         },
     )

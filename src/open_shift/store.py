@@ -773,17 +773,17 @@ class WorldStore:
         )
         return tuple((row[0], row[1]) for row in rows)
 
-    def served_flavors(self, day: int) -> set[str]:
-        """Keep the tastes already requested on this shift, including after a mode switch."""
+    def served_orders(self, day: int) -> dict[str, str]:
+        """Map guests to their requested taste, including after a mode switch."""
         rows = self._conn.execute(
             """
-            SELECT json_extract(e.payload_json, '$.order.preference_tags[0]')
+            SELECT e.actor_id, json_extract(e.payload_json, '$.order.preference_tags[0]')
             FROM story_branch_commits AS b JOIN events AS e ON e.event_id = b.service_event_id
             WHERE b.day_index = ?
             """,
             (day,),
         )
-        return {row[0] for row in rows if row[0]}
+        return {row[0]: row[1] for row in rows if row[1]}
 
     def get_story_branch_commit(self, order_id: str) -> dict[str, Any] | None:
         row = self._conn.execute(
@@ -1580,6 +1580,20 @@ class WorldStore:
                 (tick, event_type, actor_id, _json_dump(payload or {})),
             )
             return int(cursor.lastrowid)
+
+    def align_overdue_schedule(self, interval: int) -> None:
+        """Older shifts moved only the clock. Keep one next turn and every one-off."""
+        now = self.current_tick
+        rows = self._conn.execute(
+            "SELECT schedule_id, tick, event_type FROM scheduled_events WHERE tick < ?", (now,),
+        ).fetchall()
+        if rows:
+            with self._write_scope():
+                self._conn.executemany(
+                    "UPDATE scheduled_events SET tick = ? WHERE schedule_id = ?",
+                    ((now + (tick - now) % interval if kind == "agent_turn" else now, key)
+                     for key, tick, kind in rows),
+                )
 
     def scheduled_count(self) -> int:
         row = self._conn.execute(

@@ -47,7 +47,7 @@ from .paired_saves import (
 )
 from .package import PackageError, build_mod_package
 from .data_delta import DataDeltaError, apply_delta, create_delta
-from .providers import MockProvider
+from .providers import LocalPolicy
 from .scenario import create_demo_world
 from .store import WorldStore
 from .world_diagnostics import WorldDiagnosticsError, inspect_world_database
@@ -231,7 +231,7 @@ def _simulate(args: argparse.Namespace) -> int:
             if candidate.exists():
                 candidate.unlink()
     with WorldStore(db_path) as store:
-        engine = create_demo_world(store, MockProvider(), seed=args.seed)
+        engine = create_demo_world(store, LocalPolicy(), seed=args.seed)
         report = engine.run_days(args.days)
         if args.as_json:
             print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
@@ -531,7 +531,7 @@ def _provider_factory(args: argparse.Namespace):
         # Local mode is deliberately independent of provider configuration.
         # Returning a factory keeps the bridge construction path uniform while
         # guaranteeing that no API key lookup or network transport occurs.
-        return lambda: MockProvider()
+        return LocalPolicy
     if args.provider_base_url is None and args.provider_model is None:
         # Older development launch commands omitted provider settings. Keep
         # those headless bridges playable with deterministic dialogue; an
@@ -569,7 +569,7 @@ def _provider_factory(args: argparse.Namespace):
         # A missing optional key must not prevent the local bridge from
         # starting. The world remains playable with deterministic dialogue;
         # setting the key enables the configured provider.
-        return lambda: MockProvider()
+        return LocalPolicy
 
     return lambda: provider
 

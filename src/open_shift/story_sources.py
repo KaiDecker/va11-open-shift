@@ -7,7 +7,10 @@ from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 from . import narrative
+from .drinks import VisitPreference
 from .event_schedule import _SCHEDULED_PUBLIC_EVENTS
+from .providers import REST_THRESHOLD
+from .rules import BAR_VISIT_COST
 from .store import WorldStore
 from .story_graph import MAX_DAILY_CUSTOMERS
 from .world_events import (
@@ -15,17 +18,16 @@ from .world_events import (
     EVENT_CATEGORIES,
     CityEventChainStage,
     PublicWorldEvent,
+    character_story_arcs_for_day,
     tablet_chain_stage_item,
     tablet_feed_item,
 )
 
 
+_REGULARS = ("alma", "sei", "dorothy", "stella")
 _NARRATIVE_EVENT_TYPES = (
+    *narrative.LIFE_TOPICS, "talked", "bar_visited", "story_arc_resolved", "goal_completed",
     "public_world_event", "city_event_chain_stage", "character_story_stage",
-    "worked", "rested", "travelled", "message_sent", "talked", "bar_visited",
-    "invitation_created", "invitation_kept", "invitation_declined",
-    "promise_made", "promise_fulfilled", "promise_broken", "story_arc_resolved",
-    "goal_completed",
 )
 _SCHEDULED_DAYS = {
     event.event_key: day for day, entries in _SCHEDULED_PUBLIC_EVENTS.items() for event in entries
@@ -75,18 +77,19 @@ def visible_events(
 
 def generation_context(store: WorldStore, day: int, seed: int) -> dict[str, Any]:
     recent = []
-    for record in visible_events(store, day, newest_first=True, limit=16):
-        if record["event_type"] in {"public_world_event", "character_story_stage"}:
-            payload = record["payload"]
-            item = {key: payload[key] for key in ("event_key", *_PUBLIC_FIELDS) if key in payload}
-            if item:
-                recent.append(item)
+    for record in visible_events(store, day, "public_world_event", "character_story_stage", newest_first=True):
+        payload = record["payload"]
+        item = {key: payload[key] for key in ("event_key", *_PUBLIC_FIELDS) if key in payload}
+        if item:
+            recent.append(item)
+        if len(recent) == 8:
+            break
     return {
         "day": day,
         "world_seed": seed,
         "allowed_categories": sorted(EVENT_CATEGORIES),
         "allowed_agents": list(narrative.AGENT_IDS),
-        "recent_events": recent[:8][::-1],
+        "recent_events": recent[::-1],
     }
 
 
@@ -164,7 +167,48 @@ def tablet_feed(store: WorldStore, limit: int) -> dict[str, Any]:
     return {"world_day": day, "items": items}
 
 
+def _rotation(day: int) -> tuple[str, ...]:
+    start = (day - 1) % len(_REGULARS)
+    return _REGULARS[start:] + _REGULARS[:start]
+
+
+def _return_visits(store: WorldStore, day: int) -> tuple[dict[str, Any], ...]:
+    """Use each guest's own latest action. Never seat a bystander from another story."""
+    latest = {}
+    for event in store.iter_events(*narrative.LIFE_TOPICS, newest_first=True):
+        actor = event["actor_id"]
+        if actor in _REGULARS:
+            latest.setdefault(actor, event)
+        if len(latest) == len(_REGULARS):
+            break
+
+    yesterday = store.served_orders(day - 1)
+    agents = {agent.agent_id: agent for agent in store.list_agents()}
+
+    def priority(customer: str) -> tuple[bool, ...]:
+        actor = agents[customer]
+        preference = VisitPreference.from_services(store.recent_services(customer, day - 1))
+        needs_break = (
+            actor.fatigue >= REST_THRESHOLD or actor.money < BAR_VISIT_COST
+            or (preference.missed and not preference.retry)
+        )
+        # A night off guarantees the next visit. Rotation breaks ties.
+        return customer in yesterday, needs_break, not preference.retry, actor.location != "va11_hall_a"
+
+    seats = [c for c in _rotation(day) if c in latest and c in agents]
+    seats.sort(key=priority)
+    return tuple(latest[c] for c in seats[:MAX_DAILY_CUSTOMERS])
+
+
 def daily_sources(store: WorldStore, day: int) -> tuple[dict[str, Any], ...]:
+    if (
+        day > 1 and not character_story_arcs_for_day(day)
+        and store.get_meta("last_completed_story_day") == str(day - 1)
+    ):
+        visits = _return_visits(store, day)
+        if len(visits) == MAX_DAILY_CUSTOMERS:
+            return visits
+    # Scripted days and older saves without a complete action history.
     events = visible_events(store, day, *_NARRATIVE_EVENT_TYPES)
     selected = select_sources(events, day)
     if not selected:
@@ -195,9 +239,7 @@ def select_sources(
         latest.move_to_end(customer)
 
     if story_day is not None and (today or story_day > 1):
-        rotation = ("alma", "sei", "dorothy", "stella")
-        start = (story_day - 1) % len(rotation)
-        seats = rotation[start:] + rotation[:start]
+        seats = _rotation(story_day)
         selected = [today[c] for c in seats if c in today]
         selected.extend(latest[c] for c in seats if c not in today and c in latest)
         return tuple(selected[:MAX_DAILY_CUSTOMERS])

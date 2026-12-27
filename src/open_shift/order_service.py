@@ -59,7 +59,7 @@ def visit_order(
         return draft, ""
 
     # Reserve unmet requests first. Never change a cup already served this shift.
-    used = store.served_flavors(graph.day_index)
+    used = set(store.served_orders(graph.day_index).values())
     ids = graph.arrival_ids
     remaining = [graph.node(key) for key in ids[ids.index(arrival.node_id):]]
     candidates = []

@@ -6,9 +6,8 @@ import json
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from functools import partial
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from . import event_ledger, narrative, scene_dialogue, scene_history, shift_flow, story_sources
 from .bridge import (
@@ -36,11 +35,11 @@ from .engine import SimulationEngine
 from .models import DAY_MINUTES
 from .narrative import NarrativePerspective as NarrativePerspective
 from .order_service import commit_order, publish_reaction, visit_order
-from .providers import ModelProvider, MockProvider
+from .providers import ModelProvider, LocalPolicy
 from .scenario import create_demo_world
 from .store import WorldStore, story_day_for_scene
 from .story_prefetch import StoryPrefetch
-from .world_events import PublicWorldEvent
+from .world_events import PublicWorldEvent, character_story_arcs_for_day
 from .story_graph import (
     DAILY_STORY_GRAPH_VERSION,
     DailyStoryGraph,
@@ -93,7 +92,7 @@ class WorldSceneService:
             raise ValueError("experience_mode must be local or agent")
         self.db_path = Path(db_path)
         self.provider_factory = (
-            MockProvider if experience_mode == "local" else provider_factory or MockProvider
+            LocalPolicy if experience_mode == "local" else provider_factory or LocalPolicy
         )
         self.error_reporter = error_reporter
         self.seed = seed
@@ -216,6 +215,20 @@ class WorldSceneService:
             emit_timing("world_event_generation_fallback", day=day, error_type=type(exc).__name__)
             return None, exc
 
+    def _prepare_news(self, store: WorldStore, day: int, *, generate: bool) -> None:
+        self._ensure_city_event_chain(store, day)
+        if store.get_daily_story_progress(day, self._story_graph_version()) is None:
+            provider = self._event_provider(day)[0] if generate and self.experience_mode == "agent" else None
+            self._ensure_scheduled_public_event(store, provider, day=day)
+
+    def _prefetch_day(self, day: int) -> int:
+        """News can be chosen early. Unscripted guests need tonight's settlement."""
+        with self._provider_generation_lock, WorldStore(self.db_path) as store:
+            self._prepare_news(store, day, generate=True)
+        if character_story_arcs_for_day(day):
+            return len(self.prepare_daily_story_skeleton(day).nodes)
+        return 0
+
     def prepare_story_day(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Prepare only deterministic day metadata; dialogue is on-demand."""
 
@@ -223,15 +236,7 @@ class WorldSceneService:
             with store.transaction():
                 day_index = shift_flow.resume_day(store)
             self._migrate_story_day(store, day_index)
-            self._ensure_city_event_chain(store, day_index)
-            # Without prefetch, only the first visit can request today's provider news.
-            event_provider = None
-            if (
-                not self.prefetch_days and self.experience_mode == "agent"
-                and store.get_daily_story_progress(day_index, self._story_graph_version()) is None
-            ):
-                event_provider, _ = self._event_provider(day_index)
-            self._ensure_scheduled_public_event(store, event_provider, day=day_index)
+            self._prepare_news(store, day_index, generate=not self.prefetch_days)
             shift_phase = store.get_meta("shift_phase", _SHIFT_PHASE_PLAYING)
             last_completed_story_day = int(
                 store.get_meta("last_completed_story_day", "0") or 0
@@ -241,7 +246,7 @@ class WorldSceneService:
             )
         self.prepare_daily_story_skeleton(day_index)
         if self.prefetch_days:
-            self._prefetch.start(day_index + 1, partial(self._prepare_graph, mode="prefetch"))
+            self._prefetch.start(day_index + 1, self._prefetch_day)
         return {
             "world_day": day_index,
             "status": "ready",
@@ -267,90 +272,46 @@ class WorldSceneService:
             event = story_sources.with_public_context(event, public_event)
             shift_phase = customer_phase(index)
             prefix = f"day_{day_index}_customer_{index}"
-            arrival_id = f"{prefix}_arrival"
-            merge_id = f"{prefix}_merge"
-            next_arrival_id = (
-                f"day_{day_index}_customer_{index + 1}_arrival"
-                if index < len(events)
-                else None
-            )
-            perspective = narrative.perspective_for_event(event, display_names, source_tick)
-            topic = perspective.event_topic
+            event_id = int(event["event_id"])
             customer = narrative.customer(narrative.participants(event))
-            order = daily_order_for_customer(customer, int(event["event_id"]), day_index, used_flavors)
+            perspective = narrative.narrative_perspective(event, customer, display_names, source_tick)
+            topic = perspective.event_topic
+            order = daily_order_for_customer(customer, event_id, day_index, used_flavors)
             used_flavors.add(order.preference_tags[0])
-            arrival_scene = self._dialogue.arrival(
-                event,
-                display_names,
-                source_tick,
-                engine,
-                scene_id=f"{prefix}_order",
-                order=order,
-                shift_phase=shift_phase,
+            arrival = self._dialogue.arrival(
+                event, display_names, source_tick, engine, scene_id=f"{prefix}_order",
+                order=order, shift_phase=shift_phase,
             )
-            order = arrival_scene.order
-            if order is None:
+            if arrival.order is None:
                 raise ValueError("generated daily arrival did not contain an order")
-            order_id = f"order_day_{day_index}_{index}"
-            if self.experience_mode == "local":
-                order_id += "_local"
-            order = replace(order, order_id=order_id)
-            arrival_scene = replace(arrival_scene, order=order)
-            branch_targets = tuple(
-                (category.value, f"{prefix}_{category.value}")
-                for category in ServiceCategory
-            )
-            nodes.append(
-                StoryGraphNode(
-                    arrival_id,
-                    StoryNodeKind.ARRIVAL_ORDER,
-                    order.customer_id,
-                    topic,
-                    scene=arrival_scene,
-                    branch_targets=branch_targets,
-                )
-            )
-            for category in ServiceCategory:
+            suffix = "_local" if self.experience_mode == "local" else ""
+            order = replace(arrival.order, order_id=f"order_day_{day_index}_{index}{suffix}")
+            branches = {category: f"{prefix}_{category.value}" for category in ServiceCategory}
+            nodes.append(StoryGraphNode(
+                f"{prefix}_arrival", StoryNodeKind.ARRIVAL_ORDER, customer, topic,
+                scene=replace(arrival, order=order),
+                branch_targets=tuple((category.value, key) for category, key in branches.items()),
+            ))
+            merge_id = f"{prefix}_merge"
+            for category, result_id in branches.items():
                 result = self._candidate_result(order, category)
-                result_topic = scene_dialogue.result_premise(
-                    order,
-                    result,
-                    topic,
-                    perspective.personal_stake,
-                    perspective.unresolved_question,
-                )
                 reaction = self._dialogue.reaction(
-                    order,
-                    result,
-                    int(event["event_id"]),
-                    source_tick,
-                    engine,
-                    scene_id=f"{prefix}_{category.value}",
-                    shift_phase=shift_phase,
-                    event_topic=topic,
+                    order, result, event_id, source_tick, engine,
+                    scene_id=result_id, shift_phase=shift_phase, event_topic=topic,
                     personal_stake=perspective.personal_stake,
                     unresolved_question=perspective.unresolved_question,
                 )
-                nodes.append(
-                    StoryGraphNode(
-                        f"{prefix}_{category.value}",
-                        StoryNodeKind.RESULT_DIALOGUE,
-                        order.customer_id,
-                        result_topic,
-                        scene=reaction,
-                        service_category=category,
-                        next_node_id=merge_id,
-                    )
+                result_topic = scene_dialogue.result_premise(
+                    order, result, topic, perspective.personal_stake, perspective.unresolved_question,
                 )
-            nodes.append(
-                StoryGraphNode(
-                    merge_id,
-                    StoryNodeKind.MERGE,
-                    None,
-                    "",
-                    next_node_id=next_arrival_id,
-                )
-            )
+                nodes.append(StoryGraphNode(
+                    result_id, StoryNodeKind.RESULT_DIALOGUE, customer, result_topic,
+                    scene=reaction, service_category=category, next_node_id=merge_id,
+                ))
+            nodes.append(StoryGraphNode(
+                merge_id, StoryNodeKind.MERGE, None, "",
+                next_node_id=f"day_{day_index}_customer_{index + 1}_arrival" if index < len(events) else None,
+            ))
         return DailyStoryGraph(
             f"daily_story_day_{day_index}",
             day_index,
@@ -420,42 +381,37 @@ class WorldSceneService:
 
     def prepare_daily_story_skeleton(self, day_index: int) -> DailyStoryGraph:
         """The foreground must always be able to start without a provider."""
-        return self._prepare_graph(day_index, mode="skeleton")
+        return self._prepare_graph(day_index, draft=False)
 
     def prepare_daily_story_graph(self, day_index: int) -> DailyStoryGraph:
         """Explicit draft generation, including hypothetical drink responses."""
-        return self._prepare_graph(day_index, mode="draft")
+        return self._prepare_graph(day_index, draft=self.experience_mode == "agent")
 
-    def _prepare_graph(
-        self, day: int, *, mode: Literal["skeleton", "prefetch", "draft"],
-    ) -> DailyStoryGraph:
+    def _prepare_graph(self, day: int, *, draft: bool) -> DailyStoryGraph:
         if isinstance(day, bool) or not isinstance(day, int) or day < 1:
             raise ValueError("day_index must be a positive integer")
-        if self.experience_mode == "local":
-            mode = "skeleton"
-        foreground = mode == "skeleton"
         version = self._story_graph_version()
         started = monotonic_seconds()
-        if not foreground:
+        if draft:
             emit_timing("story_graph_start", day=day)
-        lock = self._lock if foreground else self._provider_generation_lock
+        lock = self._provider_generation_lock if draft else self._lock
         with lock, WorldStore(self.db_path) as store:
             self._ensure_city_event_chain(store, day)
             self._migrate_story_day(store, day)
             record = store.get_daily_story_graph(day, version)
             cached = self._ready_graph(record)
             if cached is not None:
-                if not foreground:
+                if draft:
                     emit_timing(
                         "story_graph_ready_cached", day=day, elapsed_ms=round((monotonic_seconds() - started) * 1000),
                     )
                 return cached
 
-            if record is None or foreground:
-                self._engine(store, MockProvider())
+            if record is None or not draft:
+                self._engine(store, LocalPolicy())
                 self._ensure_day_one_public_events(store, day)
                 event_ledger.ensure_character_story_events(store, day)
-            provider, provider_error = (None, None) if foreground else self._event_provider(day)
+            provider, provider_error = self._event_provider(day) if draft else (None, None)
             # Select news before taking the snapshot. A retry must reuse its original sources.
             self._ensure_scheduled_public_event(store, provider, day=day)
             if record is None:
@@ -465,7 +421,7 @@ class WorldSceneService:
                 tick = int(record["source_tick"])
                 events = tuple(self._find_event(store, event_id) for event_id in record["source_event_ids"])
             names = {agent.agent_id: agent.display_name for agent in store.list_agents()}
-            if foreground:
+            if not draft:
                 graph = self._build_daily_story_graph(store, day, tick, events, names)
                 # Claim and publish together, without exposing a partial foreground graph.
                 graph = self._publish_daily_story_graph(store, graph, claim=True)
@@ -479,8 +435,7 @@ class WorldSceneService:
             try:
                 if provider_error is not None and not (self.prefetch_days and self.allow_provider_fallback):
                     raise provider_error
-                # Prefetch selects tomorrow's news and orders only. Dialogue needs live memories.
-                engine = self._engine(store, provider) if mode == "draft" and provider is not None else None
+                engine = self._engine(store, provider) if provider is not None else None
                 try:
                     graph = self._build_daily_story_graph(store, day, tick, events, names, engine)
                 except BYOKError as exc:
@@ -602,12 +557,13 @@ class WorldSceneService:
                 return ScenePackage.from_dict(cached)
             except (TypeError, ValueError):
                 pass
-        if self.experience_mode == "local":
+        # The first guest may be bringing a private conversation or a broken promise.
+        event = story_sources.public_event_for_day(store, day) if self.experience_mode == "agent" else None
+        if event is None:
             scene = scene_dialogue.local_pre_opening_scene(day)
+            if self.experience_mode == "agent":
+                scene = replace(scene, scene_id=f"pre_opening_day_{day}")
         else:
-            # Use the same customer source that was frozen when the shift was built.
-            source = self._find_event(store, graph.source_event_ids[0])
-            event = story_sources.with_public_context(source, story_sources.public_event_for_day(store, day))
             names = {agent.agent_id: agent.display_name for agent in store.list_agents()}
             try:
                 provider = self.provider_factory()
@@ -618,7 +574,7 @@ class WorldSceneService:
                 if not self.allow_provider_fallback:
                     raise
                 self._report_error("pre-opening dialogue provider fallback", exc)
-                fallback = MockProvider()
+                fallback = LocalPolicy()
                 scene = self._dialogue.pre_opening(
                     day, event, names, store.current_tick, self._engine(store, fallback), fallback,
                 )
@@ -853,7 +809,7 @@ class WorldSceneService:
                 else:
                     target_tick = store.current_tick + self.advance_minutes
                     if target_tick > store.current_tick:
-                        engine.run_until(target_tick)
+                        engine.advance_to(target_tick)
                     self._ensure_scheduled_public_event(store)
                     day = int(store.get_meta("current_story_day", "1") or 1)
                     event = next((

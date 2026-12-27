@@ -51,8 +51,12 @@ class WorldEventProvider(Protocol):
     ) -> tuple[PublicWorldEvent, ...]:
         ...
 
-class MockProvider:
-    """Deterministic policy used for tests and headless simulation."""
+
+REST_THRESHOLD = 0.72
+
+
+class LocalPolicy:
+    """Deterministic decisions for off-duty life and offline simulation."""
 
     def _choice(
         self, context: DecisionContext, modulo: int, *, salt: str = "action"
@@ -100,7 +104,7 @@ class MockProvider:
             goal for goal in context.goals if goal.status is GoalStatus.ACTIVE
         ]
 
-        if actor.fatigue >= 0.72:
+        if actor.fatigue >= REST_THRESHOLD:
             return ActionProposal(
                 action_type=ActionType.REST,
                 duration_minutes=240,
@@ -206,3 +210,7 @@ class MockProvider:
             duration_minutes=120,
             reason_code="no_available_target",
         )
+
+
+# Existing integrations and simulation fixtures import this name.
+MockProvider = LocalPolicy

@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from open_shift.engine import SimulationEngine
 from open_shift.models import ActionProposal, ActionType, DAY_MINUTES
 from open_shift.providers import MockProvider
 from open_shift.rules import BAR_VISIT_COST, WORK_WAGE, RuleEngine
@@ -78,7 +79,7 @@ class SimulationTests(unittest.TestCase):
                 create_demo_world(store, MockProvider())
                 queued = store.scheduled_count()
                 self.assertGreater(queued, 0)
-                # A bar settlement advances the clock without running simulator turns.
+                # Simulate a pre-upgrade save. Standalone simulation stays strict.
                 store.set_current_tick(DAY_MINUTES)
             for attempt in range(2):
                 with self.subTest(attempt=attempt), WorldStore(path) as store:
@@ -87,6 +88,25 @@ class SimulationTests(unittest.TestCase):
                         engine.run_days(1)
                     self.assertEqual(store.current_tick, DAY_MINUTES)
                     self.assertEqual(store.scheduled_count(), queued)
+
+    def test_old_shift_skips_missed_turns_but_resolves_each_overdue_obligation(self) -> None:
+        with tempfile.TemporaryDirectory() as root, WorldStore(Path(root) / "world.sqlite3") as store:
+            engine = create_demo_world(store, MockProvider(), seed=13)
+            for action in (ActionType.INVITE, ActionType.PROMISE):
+                proposal = ActionProposal(action, target_id="sei", location="va11_hall_a")
+                self.assertTrue(engine.rules.execute(0, "alma", proposal).accepted)
+            start = 100 * DAY_MINUTES
+            store.set_current_tick(start)
+            with store.transaction():
+                turns = SimulationEngine.advance_shift(store)
+            self.assertEqual(turns, 4 * len(store.list_agents()))
+            self.assertEqual(store.current_tick, start + DAY_MINUTES)
+            self.assertEqual(
+                [e["event_type"] for e in store.iter_events() if e["tick"] == start],
+                ["invitation_kept", "promise_fulfilled"],
+            )
+            self.assertIsNone(store.pop_next_scheduled(store.current_tick))
+            self.assertEqual(engine.run_days(1).processed_turns, turns)
 
     def test_resume_matches_continuous_simulation(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

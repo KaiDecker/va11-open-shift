@@ -9,7 +9,7 @@ from .models import (
     DAY_MINUTES,
     DecisionContext,
 )
-from .providers import ModelProvider
+from .providers import LocalPolicy, ModelProvider
 from .rules import RuleEngine
 from .store import WorldStore
 
@@ -116,7 +116,17 @@ class SimulationEngine:
             metadata={"wage": 20},
         )
 
-    def run_until(self, target_tick: int) -> SimulationReport:
+    @classmethod
+    def advance_shift(cls, store: WorldStore) -> int:
+        """Run a day inside the settlement transaction, without external calls."""
+        seed = int(store.get_meta("world_seed", "7") or 7)
+        engine = cls(store, LocalPolicy(), seed=seed)
+        store.align_overdue_schedule(ACTION_INTERVAL_MINUTES)
+        turns, _, _ = engine.advance_to(store.current_tick + DAY_MINUTES)
+        return turns
+
+    def advance_to(self, target_tick: int) -> tuple[int, int, int]:
+        """Advance without exporting the full world for a simulation report."""
         if target_tick < self.store.current_tick:
             raise ValueError("target tick cannot be before current world time")
         self.bootstrap_schedule()
@@ -190,6 +200,10 @@ class SimulationEngine:
             )
 
         self.store.set_current_tick(target_tick)
+        return processed_turns, rejected_actions, provider_errors
+
+    def run_until(self, target_tick: int) -> SimulationReport:
+        processed_turns, rejected_actions, provider_errors = self.advance_to(target_tick)
         return self.report(
             processed_turns=processed_turns,
             rejected_actions=rejected_actions,

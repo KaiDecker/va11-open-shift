@@ -7,10 +7,11 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from open_shift import narrative, scene_dialogue
+from open_shift import narrative, scene_dialogue, story_sources
 from open_shift.dialogue import (
     DialogueLineDraft,
     DialogueTurnContext,
@@ -21,7 +22,8 @@ from open_shift.dialogue import (
 from open_shift.bridge import BridgeError, OrderResolution, SceneLine, ScenePackage
 from open_shift.byok import BYOKTransportError
 from open_shift.drinks import AlcoholRequirement, DRINK_RECIPES, DrinkOrder, ServiceCategory, ServiceResult
-from open_shift.models import DecisionContext, Memory, AgentState
+from open_shift.engine import SimulationEngine
+from open_shift.models import DAY_MINUTES, DecisionContext, Memory, AgentState
 from open_shift.paired_saves import PairedSaveManager
 from open_shift.providers import MockProvider
 from open_shift.scenario import create_demo_world
@@ -1377,56 +1379,23 @@ class DailyStoryGraphTests(unittest.TestCase):
                 self.assertIsNotNone(store.get_daily_story_graph(2, DAILY_STORY_GRAPH_VERSION))
 
     def test_candidate_generation_has_no_authoritative_world_effects(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            db_path = Path(temp_dir) / "world.sqlite3"
-            with WorldStore(db_path) as store:
-                create_demo_world(store, MockProvider(), seed=7)
-                before = {
-                    "events": store.list_events(),
-                    "memories": {
-                        agent.agent_id: store.list_memories(agent.agent_id)
-                        for agent in store.list_agents()
-                    },
-                    "relationships": store.list_relationships(),
-                    "goals": store.list_goals(),
-                    "money": {
-                        agent.agent_id: agent.money for agent in store.list_agents()
-                    },
-                }
+        def snapshot(store: WorldStore) -> tuple:
+            return (store.current_tick, store.list_agents(), store.list_relationships(),
+                    store.list_goals(), store.list_memories(), store.scheduled_count())
 
-            # Day 1 now materializes its three code-owned public events as the
-            # authoritative source catalogue before building the skeleton.
-            before_events = before["events"]
-            self._prepare(db_path)
-            with WorldStore(db_path) as store:
-                after_events = store.list_events()
-                self.assertEqual(
-                    [event["event_type"] for event in after_events[: len(before_events)]],
-                    [event["event_type"] for event in before_events],
-                )
-                self.assertEqual(
-                    len(after_events) - len(before_events),
-                    9,
-                )
-                self.assertEqual(store.list_relationships(), before["relationships"])
-                self.assertEqual(store.list_goals(), before["goals"])
-                self.assertEqual(
-                    {agent.agent_id: agent.money for agent in store.list_agents()},
-                    before["money"],
-                )
-                self.assertEqual(
-                    {
-                        agent.agent_id: store.list_memories(agent.agent_id)
-                        for agent in store.list_agents()
-                    },
-                    before["memories"],
-                )
-                self.assertFalse(
-                    any(
-                        event["event_type"] in {"drink_served", "player_scene_ack"}
-                        for event in store.list_events()
-                    )
-                )
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            with WorldStore(path) as store:
+                create_demo_world(store, MockProvider(), seed=7)
+                before = snapshot(store)
+                original = store.list_events()
+            self._prepare(path)
+            with WorldStore(path) as store:
+                self.assertEqual(snapshot(store), before)
+                events = store.list_events()
+                self.assertEqual(events[:len(original)], original)
+                added = [event["event_type"] for event in events[len(original):]]
+                self.assertCountEqual(added, ["public_world_event"] * 3 + ["character_story_stage"] * 6)
 
     def test_dialogue_scene_flow_contract_matches_vanilla_beats(self) -> None:
         pre_opening = ScenePackage(
@@ -1829,21 +1798,22 @@ class DailyStoryGraphTests(unittest.TestCase):
                 assert record is not None
                 self.assertEqual(record["status"], "ready")
 
-    def _play_to_settlement(self, service: WorldSceneService) -> tuple[ScenePackage, int]:
-        service.prepare_daily_story_graph(1)
-        self._start_shift(service)
+    def _play_to_settlement(self, service: WorldSceneService, day: int = 1) -> tuple[ScenePackage, int]:
+        self.assertEqual(service.prepare_story_day({})["world_day"], day)
+        service.wait_for_background_generation()
+        self._start_shift(service, day)
         income = 0
         for index in (1, 2, 3):
             if index == 3:
-                self._continue_scene(service, "break_day_1")
-            _, resolution = self._serve_customer(service, str(index))
+                self._continue_scene(service, f"break_day_{day}")
+            _, resolution = self._serve_customer(service, f"{day}-{index}")
             self.assertGreater(resolution.income_delta, 0)
             income += resolution.income_delta
             if index == 2:
                 self.assertIn("先走了", resolution.scene.lines[-1].text)
-        self._continue_scene(service, "closing_day_1")
-        settlement = self._open(service, "settlement")
-        self.assertEqual(settlement.scene_id, "settlement_day_1")
+        self._continue_scene(service, f"closing_day_{day}")
+        settlement = self._open(service, f"settlement-{day}")
+        self.assertEqual(settlement.scene_id, f"settlement_day_{day}")
         self.assertIn(f"¥{income}", settlement.lines[0].text)
         return settlement, income
 
@@ -1855,6 +1825,115 @@ class DailyStoryGraphTests(unittest.TestCase):
             self.assertEqual(store.get_meta("player_shift_income"), "0")
             self.assertEqual(store.get_meta("player_shift_income_day_1"), str(income))
             self.assertEqual(store.event_counts()["player_shift_completed"], 1)
+            self.assertEqual(store.current_tick, DAY_MINUTES)
+            receipt = next(store.iter_events("player_shift_completed"))
+            self.assertGreater(receipt["payload"]["agent_turns"], 0)
+            self.assertIsNone(store.pop_next_scheduled(store.current_tick))
+
+    def test_settlement_failure_rolls_back_the_whole_day_before_retry(self) -> None:
+        advance = SimulationEngine.advance_to
+
+        def interrupt(engine, tick):
+            advance(engine, tick)
+            raise RuntimeError("lost power")
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            service = WorldSceneService(path, daily_story_mode=True)
+            scene, income = self._play_to_settlement(service)
+            request = self._ack(scene.scene_id, "settle", "continued_in_bar")
+            with WorldStore(path) as store:
+                before = store.dump_state()
+                queued = store.scheduled_count()
+            with patch.object(SimulationEngine, "advance_to", interrupt):
+                with self.assertRaisesRegex(RuntimeError, "lost power"):
+                    service.ack_scene(request)
+            with WorldStore(path) as store:
+                self.assertEqual(store.dump_state(), before)
+                self.assertEqual(store.scheduled_count(), queued)
+                self.assertEqual(store.get_meta("player_shift_income"), str(income))
+            service.ack_scene(request)
+            service.ack_scene(request)
+            self._assert_settled_once(path, income)
+
+    def test_fatigue_and_money_change_visits_only_before_the_shift_is_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "world.sqlite3"
+            service = WorldSceneService(path, daily_story_mode=True, experience_mode="local")
+            with WorldStore(path) as store:
+                store.set_meta("current_story_day", 4)
+            scene, _ = self._play_to_settlement(service, 4)
+            service.ack_scene(self._ack(scene.scene_id, "end-4", "continued_in_bar"))
+            with WorldStore(path) as store:
+                def visits():
+                    return [event["actor_id"] for event in story_sources.daily_sources(store, 5)]
+
+                for agent in store.list_agents():
+                    store.update_agent(replace(agent, money=50, fatigue=0, location="home"))
+                self.assertEqual(visits(), ["dorothy", "alma", "sei"])
+                alma = store.get_agent("alma")
+                for change in ({"fatigue": 0.95}, {"money": 0}):
+                    with self.subTest(change=change):
+                        store.update_agent(replace(alma, **change))
+                        self.assertEqual(visits(), ["dorothy", "sei", "stella"])
+                graph = service.prepare_daily_story_skeleton(5)
+                store.update_agent(alma)
+                self.assertEqual(service.prepare_daily_story_skeleton(5), graph)
+
+    def test_private_action_gives_the_customer_a_topic_without_naming_bystanders(self) -> None:
+        event = {"event_id": 9, "event_type": "promise_broken", "actor_id": "alma", "target_id": "sei",
+                 "payload": {"commitment_id": 42, "private_details": "hidden"}}
+        names = {"alma": "Alma", "sei": "Sei"}
+        scene = scene_dialogue.fallback_scene(event, names, DAY_MINUTES)
+        result = WorldSceneService._candidate_result(scene.order, ServiceCategory.EXACT)
+        reaction = scene_dialogue.fallback_reaction(
+            scene.order, result, 15, event_topic=narrative.perspective_for_event(event, names, DAY_MINUTES).event_topic,
+        )
+        self.assertIn("没做到", scene.lines[0].text)
+        self.assertIn("补救", reaction.lines[1].text)
+        self.assertNotRegex("".join(line.text for line in (*scene.lines, *reaction.lines)), "Sei|hidden|路线|42")
+
+    def test_unscripted_visits_wait_for_settlement_and_survive_reopening(self) -> None:
+        plans = []
+        for mode, prefetch in (("local", 0), ("agent", 1)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                path = Path(root) / "world.sqlite3"
+                provider = RecordingProvider()
+                service = WorldSceneService(
+                    path, daily_story_mode=True, experience_mode=mode, prefetch_days=prefetch,
+                    provider_factory=lambda: provider,
+                )
+                with patch.object(provider, "decide", wraps=provider.decide) as decide:
+                    for day in range(1, 5):
+                        scene, _ = self._play_to_settlement(service, day)
+                        if day == 4:
+                            with WorldStore(path) as store:
+                                self.assertIsNone(store.get_daily_story_graph(5, service._story_graph_version()))
+                                if prefetch:
+                                    self.assertEqual(store.meta_record("background_generation:5")["node_count"], 0)
+                        service.ack_scene(self._ack(scene.scene_id, f"end-{day}", "continued_in_bar"))
+                    decide.assert_not_called()
+                graph = service.prepare_daily_story_skeleton(5)
+                guests = [graph.node(node).customer_id for node in graph.arrival_ids]
+                with WorldStore(path) as store:
+                    self.assertEqual(graph.source_tick, 4 * DAY_MINUTES)
+                    self.assertEqual(len(set(guests)), MAX_DAILY_CUSTOMERS)
+                    self.assertNotIn(guests[0], store.served_orders(4))
+                    self.assertEqual([store.get_event(key)["actor_id"] for key in graph.source_event_ids], guests)
+                    self.assertGreater(store.event_counts().get("invitation_kept", 0), 0)
+                    self.assertTrue(any(r.trust != 0.12 for r in store.list_relationships()))
+                    headline = story_sources.public_event_for_day(store, 5)["payload"]["headline"]
+                if mode == "agent":
+                    provider.dialogue_contexts.clear()
+                    self._start_shift(service, 5)
+                    self.assertTrue(provider.dialogue_contexts)
+                    for turn in provider.dialogue_contexts:
+                        self.assertIn(headline, turn.premise)
+                        self.assertNotIn(graph.node(graph.entry_node_id).topic, turn.premise)
+                reopened = WorldSceneService(path, daily_story_mode=True, experience_mode=mode)
+                self.assertEqual(reopened.prepare_daily_story_skeleton(5), graph)
+                plans.append(guests)
+        self.assertEqual(plans[0], plans[1])
 
     def test_completed_shift_opens_next_day_without_requiring_save(self) -> None:
         with tempfile.TemporaryDirectory() as root:

@@ -84,6 +84,18 @@ class WorldEventTests(unittest.TestCase):
                 self.assertIn(expected.event_key, keys)
                 self.assertIn("old_town_power_route_stage_2", keys)
 
+    def test_off_duty_actions_do_not_displace_news_from_the_next_public_context(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            service = WorldSceneService(Path(root) / "world.sqlite3")
+            event = self._event()
+            service.publish_public_world_event(event)
+            with WorldStore(service.db_path) as store:
+                for tick in range(32):
+                    store.append_event(tick, "message_sent", "alma", "sei", {"summary": "private"})
+                recent = story_sources.generation_context(store, 6, 7)["recent_events"]
+                self.assertEqual([item["event_key"] for item in recent], [event.event_key])
+                self.assertNotIn("private", repr(recent))
+
     def test_future_provider_choice_cannot_change_today_customer_rotation(self) -> None:
         event = self._event()
 

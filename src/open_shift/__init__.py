@@ -39,7 +39,7 @@ from .paired_saves import (
     PairedSaveMismatch,
     PairedSaveRecord,
 )
-from .providers import MockProvider, ModelProvider
+from .providers import LocalPolicy, MockProvider, ModelProvider
 from .runtime_config import RuntimeConfig, RuntimeConfigError, load_runtime_config
 from .runtime_config import ExperienceMode
 from .scenario import create_demo_world
@@ -52,6 +52,7 @@ from .story_graph import (
 )
 
 __all__ = [
+    "LocalPolicy",
     "MockProvider",
     "ModelProvider",
     "APIProtocol",
