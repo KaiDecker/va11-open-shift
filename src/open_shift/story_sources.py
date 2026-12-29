@@ -214,12 +214,20 @@ class _VisitHistory:
         self.openings: dict[tuple[str, str, int], int] = {}
         self.exchanges: dict[tuple[str, int], int] = {}
         self.recent: dict[str, list[tuple[int, str, str]]] = {}
-        for when, guest, kind, index, scene_id in store.recent_visit_sources(day):
-            if scene_id and when >= day - 5:
-                self.recent.setdefault(guest, []).append((when, kind, scene_id))
-            self.previous[guest] = kind
-            self.openings[guest, kind, index] = when
-            self.exchanges[kind, index] = when
+        self.recaps: set[str] = set()
+        self.questions: set[str] = set()
+        self.sequences: set[tuple[str, tuple[str, str]]] = set()
+        for v in store.recent_visit_sources(day):
+            if v.scene_id and v.day >= day - 5:
+                self.recent.setdefault(v.guest, []).append((v.day, v.kind, v.scene_id))
+            if v.earlier and v.category != "wrong" and v.day >= day - 30:
+                if v.day >= day - 7:
+                    self.recaps.add(v.guest)
+                    self.questions.add(v.kind)
+                self.sequences.add((v.guest, v.earlier))
+            self.previous[v.guest] = v.kind
+            self.openings[v.guest, v.kind, v.variant] = v.day
+            self.exchanges[v.kind, v.variant] = v.day
 
     def choice(self, event: Mapping[str, Any]) -> tuple[int, int, int]:
         guest, kind = event["actor_id"], event["event_type"]
@@ -235,22 +243,27 @@ def _visit_topics(
 ) -> tuple[dict[str, Any], ...]:
     history = _VisitHistory(store, day)
     options = []
-    for events in actions.values():
-        # Newest first. Keep just one action per topic for each of the three seats.
+    scores = {}
+    for guest, events in actions.items():
+        # Evaluate each subject once, not once per combination of all three seats.
         by_kind = {}
         for event in events:
             by_kind.setdefault(event["event_type"], event)
+        for kind, event in by_kind.items():
+            last, shared, _ = history.choice(event)
+            # Once a script is familiar, prefer a genuine connection over rerunning it.
+            linked = last and recollections.for_visit(store, day, guest, kind, history.recent.get(guest, []))
+            scores[guest, kind] = (
+                kind == history.previous.get(guest), bool(last) and day - last <= 30,
+                bool(last), -bool(linked), last, shared,
+            )
         options.append(by_kind.values())
 
     def rank(group: tuple[dict[str, Any], ...]) -> tuple[int, ...]:
         topics = {e["event_type"] for e in group}
-        repeats = sum(e["event_type"] == history.previous.get(e["actor_id"]) for e in group)
-        lines = [history.choice(e) for e in group]
-        openings = [last for last, _, _ in lines]
-        replies = [last for _, last, _ in lines]
-        return -len(topics), repeats, sum(map(bool, openings)), sum(openings), sum(replies)
+        values = (scores[e["actor_id"], e["event_type"]] for e in group)
+        return -len(topics), *map(sum, zip(*values))
 
-    # A guest with just one possible subject should not have to repeat an earlier guest.
     return min(product(*options), key=rank)
 
 
@@ -258,10 +271,18 @@ def visit_event(store: WorldStore, day: int, event: dict[str, Any]) -> dict[str,
     if event["event_type"] not in off_duty.TOPICS:
         return event
     history = _VisitHistory(store, day)
-    _, _, index = history.choice(event)
+    last, _, index = history.choice(event)
     guest = event["actor_id"]
     recall = recollections.for_visit(store, day, guest, event["event_type"], history.recent.get(guest, []))
-    return {**event, "dialogue_variant": index, "recall": recall}
+    result = {**event, "dialogue_variant": index, "recall": recall}
+    # Keep a day recap occasional, with a different question and a different pair of facts.
+    if (last and not recall and event.get("event_id")
+            and guest not in history.recaps and event["event_type"] not in history.questions):
+        earlier = store.earlier_activities(guest, event["tick"], store.current_tick - DAY_MINUTES, event["event_id"])
+        sequence = off_duty.lead_in(result, earlier)
+        if sequence and (guest, sequence) not in history.sequences:
+            result["earlier_actions"] = sequence
+    return result
 
 
 def daily_sources(store: WorldStore, day: int) -> tuple[dict[str, Any], ...]:

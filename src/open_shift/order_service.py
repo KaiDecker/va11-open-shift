@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
-from . import off_duty, scene_history, story_sources
+from . import local_dialogue, off_duty, scene_history, story_sources
 from .bridge import BridgeError, OrderResolution, ScenePackage
 from .drinks import (
     DrinkOrder, DrinkSubmission, ServiceResult, VisitPreference, daily_order_for_customer,
@@ -160,8 +160,10 @@ def commit_order(
                 raise ValueError("selected daily result branch was invalid")
             response_id = target.scene.scene_id
             source = story_sources.visit_event(store, daily.graph.day_index, source)
-            if "dialogue_variant" in source:
-                event["dialogue_variant"] = source["dialogue_variant"]
+            slot = local_dialogue.tasting_variant(store, daily.graph.day_index, result)
+            if slot is not None:
+                source["tasting_variant"] = slot
+            event.update(off_duty.choices(source))
             event.update(
                 source_event_id=daily.graph.source_event_id(daily.arrival),
                 story_day=daily.graph.day_index, story_node_id=target.node_id, income_delta=income,

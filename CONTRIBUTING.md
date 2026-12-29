@@ -28,6 +28,15 @@ $env:PYTHONPATH = "src"
 python -m unittest discover -s tests -v
 ```
 
+如需检查长期重复，设置好上面的 `PYTHONPATH` 后，单独运行
+`python tests/dialogue_soak.py --days 365 --seed 7`。它在临时世界中用本地模式每天接待三人，
+按原单正确出杯，结算后重开服务。测试结束即清理临时存档，不需要游戏或 API。
+
+`story` 排除了点单卡和品酒句，`without name` 隐去品酒句中的酒名，`tasting form` 还会隐去口味。
+Jill 直接报酒名的两句收尾没有品酒句，仍保留追问和告别参与故事统计。
+按同一位客人逐字比较，首次出现不算重复。`<=7d` 和 `<=30d` 统计距离上一次相同对白不超过
+相应天数的次数，`median gap` 是重复间隔中位数。整段开店对白单独统计。
+
 涉及 GameMaker 或发行包的改动，还应说明：
 
 - Steam 原版是否保持只读

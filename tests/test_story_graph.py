@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from open_shift import narrative, scene_dialogue, story_sources
+from open_shift import narrative, off_duty, scene_dialogue, story_sources
 from open_shift.dialogue import (
     DialogueLineDraft,
     DialogueTurnContext,
@@ -27,7 +27,7 @@ from open_shift.models import DAY_MINUTES, DecisionContext, Memory, AgentState
 from open_shift.paired_saves import PairedSaveManager
 from open_shift.providers import MockProvider
 from open_shift.scenario import create_demo_world
-from open_shift.store import WorldStore
+from open_shift.store import ServedVisit, WorldStore
 from open_shift.story_graph import (
     DAILY_STORY_GRAPH_VERSION,
     MAX_DAILY_CUSTOMERS,
@@ -1933,8 +1933,7 @@ class DailyStoryGraphTests(unittest.TestCase):
                 self.assertIsNone(recall(actor_id="alma"))
                 self.assertIsNone(recall(event_type="worked"))
 
-                scene_id = next(scene for _, guest, _, _, scene in store.recent_visit_sources(5)
-                                if guest == "dorothy")
+                scene_id = next(v.scene_id for v in store.recent_visit_sources(5) if v.guest == "dorothy")
                 receipt = "dialogue_transcript:" + scene_id
                 original = store.meta_record(receipt)
                 for changes in ({"story_day": 2}, {"scene_id": "other"}, {"lines": None},
@@ -1978,11 +1977,41 @@ class DailyStoryGraphTests(unittest.TestCase):
                 result = reopen().resolve_order(request)
                 self.assertEqual(result, reopen().resolve_order(request))
                 self.assertGreater(result.income_delta, 0)
-                self.assertEqual(len(result.scene.lines), 5 if mode == "agent" else 3)
+                self.assertEqual(len(result.scene.lines), 5 if mode == "agent" else 2)
+                if mode == "local":
+                    self.assertTrue(result.scene.lines[0].text.startswith(result.result.beverage_name + "。"))
                 self.assertEqual(result.scene.lines[-2].speaker_id, "jill")
                 self.assertIn("认出你", result.scene.lines[-2].text)
                 self.assertIn("小凳子", result.scene.lines[-1].text)
                 self.assertEqual(result.scene.lines[-1].line_id, "departure")
+
+    def test_familiar_story_can_end_with_two_earlier_actions_but_never_private_details(self) -> None:
+        with tempfile.TemporaryDirectory() as root, WorldStore(Path(root) / "world.db") as store:
+            create_demo_world(store, MockProvider())
+            store.set_current_tick(10 * DAY_MINUTES)
+            now = store.current_tick
+            store.append_event(now - DAY_MINUTES, "conversation", "sei")
+            store.append_event(now - 90, "travelled", "sei", payload={"location": "hidden"})
+            store.append_event(now - 70, "message_sent", "sei", "alma", {"summary": "hidden"})
+            store.append_event(now - 60, "conversation", "stella")
+            store.append_event(now - 50, "promise_made", "sei", "alma")
+            source = store.get_event(store.append_event(now - 30, "worked", "sei"))
+            store.append_event(now - 10, "rested", "sei")
+            # Even a late record with a backdated tick cannot rewrite the issued story.
+            store.append_event(now - 40, "conversation", "sei")
+            history = [ServedVisit(i + 1, "sei", "worked", i, "", "exact", "scloud", 0, None)
+                       for i in range(len(off_duty.TOPICS["worked"]))]
+            with patch.object(store, "recent_visit_sources", return_value=history):
+                visit = story_sources.visit_event(store, 11, source)
+                self.assertEqual(visit["earlier_actions"], ("travelled", "message_sent"))
+                self.assertIsNone(off_duty.lead_in(visit, [(1, "worked"), (1, "travelled"), (1, "rested")]))
+                script = off_duty.for_event(visit)
+                self.assertLess(script.goodbye.index("赶了段路"), script.goodbye.index("发了条消息"))
+                self.assertNotRegex(script.goodbye, "hidden|alma|休息|聊天|承诺")
+                frozen = json.loads(json.dumps(off_duty.choices(visit)))
+                self.assertEqual(off_duty.for_event(source | frozen), script)
+                history.append(history[0]._replace(day=10, kind="rested", earlier=("travelled", "worked")))
+                self.assertNotIn("earlier_actions", story_sources.visit_event(store, 11, source))
 
     def test_visit_avoids_yesterdays_topic_and_another_guests_topic(self) -> None:
         with tempfile.TemporaryDirectory() as root:

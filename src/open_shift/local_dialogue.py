@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import replace
 
 from .bridge import SPEAKER_PORTRAITS, SceneLine, ScenePackage
-from .drinks import AlcoholRequirement, DrinkOrder, ServiceCategory, ServiceResult
+from .drinks import DRINK_RECIPES, AlcoholRequirement, DrinkOrder, ServiceCategory, ServiceResult
 from .off_duty import Exchange
 from .recollections import Recall
-from .store import story_day_for_scene
+from .store import WorldStore, story_day_for_scene
 
 
 # Keep each short conversation together. Never ask for an ingredient or a
@@ -100,6 +101,7 @@ _OPENINGS = (
 )
 
 _TASTES = {"sweet": "甜的", "bitter": "苦的", "sour": "酸的", "spicy": "辣的", "bubbly": "带气泡的"}
+_RECIPES = {recipe.drink_id: recipe for recipe in DRINK_RECIPES}
 _REQUESTS = {
     "alma": "来杯{taste}",
     "sei": "我想喝杯{taste}",
@@ -122,8 +124,34 @@ def _exchange(order: DrinkOrder, scene_id: str | None) -> Exchange:
     return choices[(max(1, day) - 1) % len(choices)]
 
 
-def opening(day: int) -> ScenePackage:
-    lines = _OPENINGS[(day - 1) % len(_OPENINGS)]
+def _opening_lines(day: int, store: WorldStore | None) -> tuple[str, ...]:
+    # A short monthly look back uses only the bar's actual sales, never a guest's private life.
+    if store and day > 30 and day % 30 == 1:
+        sales = Counter(
+            _RECIPES[v.drink].display_name for v in store.recent_visit_sources(day, 30)
+            if v.category != ServiceCategory.WRONG.value and v.drink in _RECIPES
+        )
+        if len(sales) >= 2:
+            (first, count), (second, runner_up) = sales.most_common(2)
+            return (
+                f"这三十天，光是 {first} 就卖了 {count} 杯！",
+                f"我还以为是 {second} 最多。",
+                f"也有 {runner_up} 杯。你怎么猜的？",
+                "靠手腕。它比我记得清楚。",
+            )
+        return _OPENINGS[-1]
+    # The first seven setups and their payoffs must move together.
+    pauses = (day - 1) // 30 if store else 0
+    cycle, slot = divmod(day - 1 - pauses, len(_OPENINGS))
+    if slot < 14:
+        slot = slot // 7 * 7 + (slot + cycle * 3) % 7
+    else:
+        slot = 14 + (slot - 14 + cycle * 2) % (len(_OPENINGS) - 14)
+    return _OPENINGS[slot]
+
+
+def opening(day: int, store: WorldStore | None = None) -> ScenePackage:
+    lines = _opening_lines(day, store)
     return ScenePackage(
         f"pre_opening_day_{day}_local",
         tuple(
@@ -220,6 +248,68 @@ _MISSED = {
 }
 
 
+_COMPARE = {
+    "alma": "上回是{before}，今天是{now}。{drink}，算你又猜中了。",
+    "sei": "上次那杯是{before}吧？今天想喝{now}。嗯，{drink}正好。",
+    "dorothy": "上回我投{before}一票。今天{now}赢啦！干杯，{drink}！",
+    "stella": "从{before}换到{now}……嗯。今晚我更喜欢这杯{drink}。",
+}
+
+
+def tasting_variant(store: WorldStore, day: int, result: ServiceResult) -> int | str | None:
+    """Choose a tasting line, a flavor comparison or a direct handoff by Jill."""
+    if result.category is ServiceCategory.WRONG:
+        return None
+    guest = result.customer_id
+    last, same = {}, {}
+    previous = None
+    compared = 0
+    for visit in store.recent_visit_sources(day, 21):
+        if visit.guest != guest:
+            continue
+        previous = visit
+        if visit.tasting in _TASTES:
+            compared = visit.day
+        elif visit.category == result.category.value and isinstance(visit.tasting, int):
+            last[visit.tasting] = visit.day
+            if visit.drink == result.beverage_id:
+                same[visit.tasting] = visit.day
+    choices = range(len(_TASTING[result.category][guest]))
+    # If every compliment was just heard, compare real drinks or let Jill
+    # continue the conversation herself. Never shorten a correction or a substitution.
+    if (result.category is ServiceCategory.EXACT and previous
+            and all(last.get(i, -7) >= day - 7 for i in choices)):
+        if (day - compared > 5 and day - previous.day <= 3 and guest in _COMPARE
+                and previous.category != ServiceCategory.WRONG.value):
+            before, now = _RECIPES.get(previous.drink), _RECIPES.get(result.beverage_id)
+            if before and now and before.flavor != now.flavor:
+                return before.flavor
+        if result.order_id.endswith("_local") and previous.tasting != "handoff":
+            return "handoff"
+    return min(choices, key=lambda i: (
+        bool(previous and previous.tasting == i), same.get(i, -7) >= day - 7, last.get(i, 0), same.get(i, 0),
+    ))
+
+
+def _tasting_text(order: DrinkOrder, result: ServiceResult, scene_id: str | None,
+                  exchange: Exchange | None, agent: bool) -> str:
+    guest = order.customer_id
+    slot = exchange.tasting_variant if exchange else None
+    switched = order.order_id.endswith("_local") == agent
+    if isinstance(slot, str):
+        recipe = _RECIPES.get(result.beverage_id)
+        if not switched and recipe and slot in _TASTES and guest in _COMPARE and result.category is ServiceCategory.EXACT:
+            return _COMPARE[guest].format(before=_TASTES[slot], now=_TASTES[recipe.flavor], drink=result.beverage_name)
+        slot = None
+    if slot is None:
+        slot = (story_day_for_scene(scene_id or "") or 1) - 1 + agent
+    elif switched:
+        # Reopening in the other mode uses that mode's alternate phrasing.
+        slot += 1
+    choices = _TASTING[result.category][guest]
+    return choices[slot % len(choices)].format(drink=result.beverage_name)
+
+
 def ending(customer: str, reply: str, goodbye: str) -> tuple[SceneLine, SceneLine]:
     """Jill's last question and the guest's answer always travel together."""
     return (
@@ -233,14 +323,15 @@ def reaction(
     *, exchange: Exchange | None = None, agent_fallback: tuple[str, str] | None = None,
 ) -> ScenePackage:
     customer = order.customer_id
+    if (not agent_fallback and result.category is ServiceCategory.EXACT
+            and exchange and exchange.tasting_variant == "handoff"):
+        reply = f"{result.beverage_name}。{exchange.follow_up}"
+        return ScenePackage(scene_id or f"local_order_result_{event_id}", ending(customer, reply, exchange.goodbye))
     if result.category is ServiceCategory.WRONG:
         first = wrong_drink_line(order, result)
         reply, goodbye = _MISSED[customer]
     else:
-        choices = _TASTING[result.category][customer]
-        day = story_day_for_scene(scene_id or "") or 1
-        slot = day if agent_fallback else day - 1
-        first = choices[slot % len(choices)].format(drink=result.beverage_name)
+        first = _tasting_text(order, result, scene_id, exchange, bool(agent_fallback))
         if not agent_fallback and not exchange and order.display_text == _request_text(order):
             exchange = _exchange(order, scene_id)
         # An older order may have no recorded setup.

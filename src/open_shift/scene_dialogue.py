@@ -20,6 +20,7 @@ from .drinks import DrinkOrder, ServiceCategory, ServiceResult, order_for_custom
 from .engine import SimulationEngine
 from .models import DecisionContext
 from .providers import DialogueProvider, ModelProvider
+from .store import WorldStore
 
 
 def validate_dialogue_scene_flow(
@@ -97,9 +98,9 @@ def scene_mentions_event(scene: ScenePackage, event_topic: str, *, opening_only:
     return any(term in text for term in terms)
 
 
-def local_pre_opening_scene(day_index: int) -> ScenePackage:
+def local_pre_opening_scene(day_index: int, store: WorldStore | None = None) -> ScenePackage:
     return validate_dialogue_scene_flow(
-        local_dialogue.opening(day_index), scene_type="pre_opening"
+        local_dialogue.opening(day_index, store), scene_type="pre_opening"
     )
 
 
@@ -249,7 +250,7 @@ def fallback_reaction(
         decision = fallback_decision_prompt(order.customer_id, topic, personal_stake, unresolved_question)
         closing = fallback_departure(order.customer_id, service_event_id)
     return local_dialogue.reaction(
-        order, result, service_event_id, scene_id, agent_fallback=(decision, closing),
+        order, result, service_event_id, scene_id, exchange=exchange, agent_fallback=(decision, closing),
     )
 
 

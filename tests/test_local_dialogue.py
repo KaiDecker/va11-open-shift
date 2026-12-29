@@ -4,10 +4,11 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 from open_shift import local_dialogue, off_duty, recollections, scene_dialogue
 from open_shift.drinks import AlcoholRequirement, ServiceCategory, ServiceResult, order_for_customer
-from open_shift.store import WorldStore
+from open_shift.store import ServedVisit, WorldStore
 
 
 class LocalDialogueTests(unittest.TestCase):
@@ -18,6 +19,68 @@ class LocalDialogueTests(unittest.TestCase):
             self.assertEqual(scene, local_dialogue.opening(day))
             self.assertEqual([line.speaker_id for line in scene.lines], ["dana", "jill"] * 2)
             self.assertIsNone(scene.lines[1].portrait_id)
+
+    def test_tasting_rotates_with_served_drinks_even_on_the_same_calendar_slot(self) -> None:
+        store = Mock(spec=WorldStore)
+        history = []
+        store.recent_visit_sources.return_value = history
+        result = ServiceResult("order", "sei", ServiceCategory.EXACT, "scloud", "Sun Cloud", True)
+        for day in (1, 4, 7):
+            slot = local_dialogue.tasting_variant(store, day, result)
+            history.append(ServedVisit(day, "sei", "rested", 0, "scene", "exact", "scloud", slot, None))
+        self.assertEqual([v.tasting for v in history], [0, 1, 2])
+        history.append(history[0]._replace(day=8, guest="alma"))
+        self.assertEqual(local_dialogue.tasting_variant(store, 10, result), 0)
+        self.assertIsNone(local_dialogue.tasting_variant(store, 10, replace(result, category=ServiceCategory.WRONG)))
+
+    def test_taste_comparison_uses_the_previous_served_flavor_and_respects_a_miss(self) -> None:
+        store = Mock(spec=WorldStore)
+        result = ServiceResult("day_9_local", "sei", ServiceCategory.EXACT, "scloud", "Sun Cloud", True)
+        visits = [ServedVisit(5 + i, "sei", "worked", i, "", "exact", "moblast", i, None) for i in range(3)]
+        store.recent_visit_sources.return_value = visits
+        flavor = local_dialogue.tasting_variant(store, 9, result)
+        self.assertEqual(flavor, "sweet")
+        order = replace(order_for_customer("sei", 1), order_id=result.order_id)
+        event = {"event_type": "worked", "actor_id": "sei", "tasting_variant": flavor}
+        text = local_dialogue.reaction(order, result, 1, None, exchange=off_duty.for_event(event)).lines[0].text
+        self.assertRegex(text, "甜的.*苦的.*Sun Cloud")
+        for change in (dict(category="wrong"), dict(drink="scloud"), dict(tasting=flavor)):
+            visits.append(visits[-1]._replace(day=8, **change))
+            slot = local_dialogue.tasting_variant(store, 9, result)
+            self.assertEqual(slot, "handoff")
+            visits.pop()
+
+        visits.append(visits[-1]._replace(day=8, tasting="handoff", drink="scloud"))
+        self.assertIsInstance(local_dialogue.tasting_variant(store, 9, result), int)
+        short = off_duty.for_event(event | {"tasting_variant": "handoff"})
+        scene = local_dialogue.reaction(order, result, 1, None, exchange=short)
+        self.assertEqual([line.speaker_id for line in scene.lines], ["jill", "sei"])
+        self.assertEqual(scene.lines[0].text, "Sun Cloud。" + short.follow_up)
+        self.assertEqual(scene.lines[1].line_id, "departure")
+        self.assertEqual(scene.lines[1].text, short.goodbye)
+        for category in (ServiceCategory.WRONG, ServiceCategory.SPECIAL, ServiceCategory.ACCEPTABLE):
+            actual = local_dialogue.reaction(order, replace(result, category=category), 1, None, exchange=short)
+            self.assertEqual(len(actual.lines), 3)
+
+    def test_opening_uses_actual_sales_and_keeps_each_setup_before_its_payoff(self) -> None:
+        store = Mock(spec=WorldStore)
+        visit = ServedVisit(30, "sei", "worked", 0, "order", "exact", "scloud", 1, None)
+        store.recent_visit_sources.return_value = [
+            visit, visit._replace(day=29), visit._replace(drink="beer", category="acceptable"),
+            visit._replace(drink="beer", category="wrong"),
+        ]
+        lines = local_dialogue.opening(31, store).lines
+        self.assertIn("Sun Cloud", lines[0].text)
+        self.assertIn("2 杯", lines[0].text)
+        self.assertIn("Beer", lines[1].text)
+        self.assertIn("1 杯", lines[2].text)
+        prior = set()
+        for day in range(1, 366):
+            item = local_dialogue._opening_lines(day, store)
+            if item in local_dialogue._OPENINGS[7:14]:
+                index = local_dialogue._OPENINGS.index(item) - 7
+                prior.remove(local_dialogue._OPENINGS[index])
+            prior.add(item)
 
     def test_same_taste_gets_different_conversations_and_a_stable_order_card(self) -> None:
         for customer in ("alma", "sei", "dorothy", "stella", "dana"):

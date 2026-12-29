@@ -4,8 +4,9 @@ import json
 import re
 import sqlite3
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, NamedTuple
 
 from .diagnostics import emit_timing
 from .models import (
@@ -27,6 +28,12 @@ _ERROR_CODE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 
 def _json_dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+@lru_cache(maxsize=256)
+def _memory_tags(encoded: str) -> tuple[str, ...]:
+    """Different memories frequently share identical immutable tag lists."""
+    return tuple(json.loads(encoded))
 
 
 _SCENE_DAY = re.compile(r"(?:^|_)day_([0-9]+)(?:_|$)")
@@ -69,6 +76,18 @@ def _receipt_matches_day(key: str, value: str, day: int) -> bool:
         ):
             return True
     return False
+
+
+class ServedVisit(NamedTuple):
+    day: int
+    guest: str
+    kind: str
+    variant: int
+    scene_id: str
+    category: str
+    drink: str
+    tasting: int | str | None
+    earlier: tuple[str, str] | None
 
 
 class WorldStore:
@@ -773,25 +792,38 @@ class WorldStore:
         )
         return tuple((row[0], row[1]) for row in rows)
 
-    def recent_visit_sources(self, day: int) -> Iterator[tuple[int, str, str, int, str]]:
+    def recent_visit_sources(self, day: int, days: int = 90) -> Iterator[ServedVisit]:
         """Completed visits only, excluding drafts and the shift being prepared."""
         rows = self._conn.execute(
             """
             SELECT b.day_index, drink.actor_id, source.event_type,
                    coalesce(json_extract(drink.payload_json, '$.dialogue_variant'), 0),
-                   json_extract(drink.payload_json, '$.source_scene_id')
+                   coalesce(json_extract(drink.payload_json, '$.source_scene_id'), ''), b.category,
+                   json_extract(drink.payload_json, '$.result.beverage_id'),
+                   json_extract(drink.payload_json, '$.tasting_variant'),
+                   json_extract(drink.payload_json, '$.earlier_actions[0]'),
+                   json_extract(drink.payload_json, '$.earlier_actions[1]')
             FROM story_branch_commits AS b
             JOIN daily_story_progress AS p USING (day_index, generation_version)
             JOIN events AS drink ON drink.event_id = b.service_event_id
             JOIN events AS source ON source.event_id = json_extract(drink.payload_json, '$.source_event_id')
             WHERE b.day_index >= ? AND b.day_index < ? AND p.status = 'completed'
               AND b.day_index <= CAST((SELECT value FROM world_meta WHERE key = 'last_completed_story_day') AS INTEGER)
-            ORDER BY b.day_index
+            ORDER BY b.day_index, b.service_event_id
             """,
-            (day - 30, day),
+            (day - days, day),
         )
         for row in rows:
-            yield row[0], row[1], row[2], row[3], row[4] or ""
+            yield ServedVisit(*row[:8], row[8:] if row[8] and row[9] else None)
+
+    def earlier_activities(self, guest: str, tick: int, since: int, event_id: int) -> Iterator[tuple[int, str]]:
+        """Only this guest's preceding actions, never messages, targets or amounts."""
+        rows = self._conn.execute(
+            """SELECT tick, event_type FROM events
+               WHERE actor_id = ? AND tick > ? AND tick < ? AND event_id < ?
+               ORDER BY tick DESC, event_id DESC""", (guest, since, tick, event_id),
+        )
+        return ((row[0], row[1]) for row in rows)
 
     def served_orders(self, day: int) -> dict[str, str]:
         """Map guests to their requested taste, including after a mode switch."""
@@ -1254,7 +1286,7 @@ class WorldStore:
         ).fetchall()
         scored: list[tuple[float, int, sqlite3.Row, tuple[str, ...]]] = []
         for row in rows:
-            memory_tags = tuple(json.loads(row["tags_json"]))
+            memory_tags = _memory_tags(row["tags_json"])
             age_days = max(0.0, (tick - int(row["tick"])) / 1_440)
             recency = 1.0 / (1.0 + age_days)
             relevance = len(wanted.intersection(memory_tags))
@@ -1305,51 +1337,41 @@ class WorldStore:
         """Archive duplicate and low-value recollections, retaining key facts."""
         if max_active < 1:
             raise ValueError("max_active must be positive")
-        if agent_id is None:
-            rows = self._conn.execute("SELECT * FROM memories WHERE archived = 0 ORDER BY agent_id, importance DESC, memory_id").fetchall()
-        else:
-            rows = self._conn.execute("SELECT * FROM memories WHERE agent_id = ? AND archived = 0 ORDER BY agent_id, importance DESC, memory_id", (agent_id,)).fetchall()
-        seen: set[tuple[str, str]] = set()
-        archive_ids: list[int] = []
-        duplicate_ids: set[int] = set()
-        active_counts: dict[str, int] = {}
-        protected_tags = {"promise", "commitment", "unresolved", "milestone"}
-        for row in rows:
-            owner = str(row["agent_id"])
-            key = (owner, str(row["summary"]).strip().casefold())
-            tags = set(json.loads(row["tags_json"]))
-            important = float(row["importance"]) >= 0.7 or bool(protected_tags.intersection(tags))
-            if key in seen and not important:
-                duplicate_ids.add(int(row["memory_id"]))
-                archive_ids.append(int(row["memory_id"]))
+        # Important memories can outgrow the soft limit. Once they fill it, no
+        # comparison with their full text can change which ordinary memories fit.
+        scope = " AND agent_id = ?" if agent_id is not None else ""
+        owners = self._conn.execute(
+            f"""SELECT agent_id, count(*), sum(importance >= 0.7) FROM memories
+                WHERE archived = 0{scope} GROUP BY agent_id""", (agent_id,) if scope else (),
+        ).fetchall()
+        protected = {"promise", "commitment", "unresolved", "milestone"}
+        archive = []
+        for owner, total, important in owners:
+            if total == important:
                 continue
-            seen.add(key)
-            active_counts[owner] = active_counts.get(owner, 0) + 1
-        for row in rows:
-            if int(row["memory_id"]) in duplicate_ids:
-                continue
-            owner = str(row["agent_id"])
-            if active_counts.get(owner, 0) <= max_active or float(row["importance"]) >= 0.7:
-                continue
-            tags = set(json.loads(row["tags_json"]))
-            if protected_tags.intersection(tags):
-                continue
-            archive_ids.append(int(row["memory_id"]))
-            active_counts[owner] -= 1
-        unique_ids = set(archive_ids)
-        if unique_ids:
+            candidates = []
+            seen = set()
+            ordinary = " AND importance < 0.7" if important >= max_active else ""
+            rows = self._conn.execute(
+                f"""SELECT memory_id, importance, summary, tags_json FROM memories
+                    WHERE agent_id = ? AND archived = 0{ordinary}
+                    ORDER BY importance DESC, memory_id""", (owner,),
+            )
+            remaining = total
+            for key, weight, summary, tags in rows:
+                text = summary.strip().casefold()
+                if weight < 0.7 and protected.isdisjoint(_memory_tags(tags)):
+                    if text in seen:
+                        archive.append(key)
+                        remaining -= 1
+                        continue
+                    candidates.append(key)
+                seen.add(text)
+            archive.extend(candidates[:max(0, remaining - max_active)])
+        if archive:
             with self._write_scope():
-                self._conn.executemany("UPDATE memories SET archived = 1 WHERE memory_id = ?", ((item,) for item in unique_ids))
-        if agent_id is None:
-            remaining = int(self._conn.execute(
-                "SELECT COUNT(*) AS count FROM memories WHERE archived = 0"
-            ).fetchone()["count"])
-        else:
-            remaining = int(self._conn.execute(
-                "SELECT COUNT(*) AS count FROM memories WHERE agent_id = ? AND archived = 0",
-                (agent_id,),
-            ).fetchone()["count"])
-        result = {"archived_count": len(unique_ids), "remaining_count": remaining}
+                self._conn.executemany("UPDATE memories SET archived = 1 WHERE memory_id = ?", ((k,) for k in archive))
+        result = {"archived_count": len(archive), "remaining_count": sum(row[1] for row in owners) - len(archive)}
         emit_timing("memory_compacted", agent_id=agent_id or "*", **result, max_active=max_active)
         return result
 

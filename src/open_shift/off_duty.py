@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Mapping
+from dataclasses import dataclass, replace
+from typing import Any, Iterable, Mapping
 
 
 @dataclass(frozen=True, slots=True)
@@ -12,6 +12,7 @@ class Exchange:
     reply: str
     follow_up: str
     goodbye: str
+    tasting_variant: int | str | None = None
 
 
 # The four scripted visits have specific decisions. Avoid reading third-person
@@ -324,7 +325,7 @@ TOPICS = {
 }
 
 
-def for_event(event: Mapping[str, Any] | None) -> Exchange | None:
+def _script(event: Mapping[str, Any] | None) -> Exchange | None:
     if not event:
         return None
     kind = event.get("event_type")
@@ -338,3 +339,68 @@ def for_event(event: Mapping[str, Any] | None) -> Exchange | None:
         if isinstance(index, int) and 0 <= index < len(TOPICS[kind]):
             return TOPICS[kind][index].get(event.get("actor_id"))
     return None
+
+
+# Keep only public, completed actions. The order of these verbs comes from
+# the guest's day, never from a random combination of unrelated scripts.
+_ACTIVITIES = {
+    "worked": "上了班", "rested": "歇了一会儿", "travelled": "赶了段路",
+    "message_sent": "发了条消息", "conversation": "跟人聊了一阵",
+    "invitation_kept": "赴了个约", "promise_fulfilled": "把答应的事办了",
+}
+_BEFORE = {
+    "worked": "上班前还干什么了？",
+    "rested": "歇下来之前忙什么去了？",
+    "travelled": "出门之前呢？",
+    "message_sent": "发消息之前在忙什么？",
+    "conversation": "坐下来聊天之前呢？",
+    "invitation_kept": "去赴约之前还忙了些什么？",
+    "invitation_created": "开口约人之前呢？",
+    "promise_made": "答应帮忙之前，手头就有事吧？",
+    "promise_fulfilled": "办完这件事之前，你还忙了什么？",
+}
+_DAY_END = {
+    "alma": "先{first}，又{second}。够了，我要关机了。回见。",
+    "sei": "我先{first}，后来又{second}。啊，难怪有点累。晚安。",
+    "dorothy": "先{first}，再{second}！今天的最后一站是你这儿。拜拜！",
+    "stella": "先{first}，之后又{second}。今晚就到这里吧。晚安。",
+}
+
+
+def lead_in(event: Mapping[str, Any], earlier: Iterable[tuple[int, str]]) -> tuple[str, str] | None:
+    """A resolved opening can move on. Keep questions with their authored answers."""
+    kind = event["event_type"]
+    script = _script(event)
+    if kind not in _BEFORE or not script or script.aside.endswith("？") or script.reply.endswith("？"):
+        return None
+    latest = None
+    for tick, action in earlier:
+        if action == kind or action not in _ACTIVITIES:
+            continue
+        if latest is None:
+            latest = tick, action
+        elif tick < latest[0] and action != latest[1]:
+            return action, latest[1]
+    return None
+
+
+def for_event(event: Mapping[str, Any] | None) -> Exchange | None:
+    script = _script(event)
+    if not script or not event:
+        return None
+    slot = event.get("tasting_variant")
+    if isinstance(slot, (int, str)):
+        script = replace(script, tasting_variant=slot)
+    actions = event.get("earlier_actions")
+    question = _BEFORE.get(event["event_type"])
+    if question and isinstance(actions, (list, tuple)) and len(actions) == 2:
+        if all(isinstance(k, str) and k in _ACTIVITIES for k in actions):
+            first, second = (_ACTIVITIES[k] for k in actions)
+            goodbye = _DAY_END[event["actor_id"]].format(first=first, second=second)
+            return replace(script, follow_up=question, goodbye=goodbye)
+    return script
+
+
+def choices(event: Mapping[str, Any]) -> dict[str, Any]:
+    """The small set of decisions needed to replay the actual order across modes."""
+    return {k: event[k] for k in ("dialogue_variant", "tasting_variant", "earlier_actions") if k in event}

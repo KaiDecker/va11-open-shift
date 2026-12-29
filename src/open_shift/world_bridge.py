@@ -562,7 +562,7 @@ class WorldSceneService:
         # The first guest may be bringing a private conversation or a broken promise.
         event = story_sources.public_event_for_day(store, day) if self.experience_mode == "agent" else None
         if event is None or event["payload"].get("stage_day", day) != day:
-            scene = scene_dialogue.local_pre_opening_scene(day)
+            scene = scene_dialogue.local_pre_opening_scene(day, store)
             if self.experience_mode == "agent":
                 scene = replace(scene, scene_id=f"pre_opening_day_{day}")
         else:
@@ -708,7 +708,7 @@ class WorldSceneService:
         source_id = served.get("source_event_id")
         source = store.get_event(source_id) if isinstance(source_id, int) else None
         if source:
-            source["dialogue_variant"] = served.get("dialogue_variant", 0)
+            source.update(off_duty.choices(served))
         scene = self._dialogue.feedback(
             DrinkOrder.from_dict(served["order"]), ServiceResult.from_dict(served["result"]),
             event_id, draft.scene_id, node.topic,

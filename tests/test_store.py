@@ -145,6 +145,20 @@ class WorldStoreTests(unittest.TestCase):
                 active = store.retrieve_memories("a", 30, limit=20)
                 self.assertTrue(any(item.summary == "Keep this promise." for item in active))
 
+    def test_over_capacity_protected_memories_do_not_evict_other_guests_or_open_promises(self) -> None:
+        with tempfile.TemporaryDirectory() as root, WorldStore(Path(root) / "world.db") as store:
+            for guest in ("a", "b"):
+                store.add_agent(AgentState(guest, guest.upper(), "home", 10, 0.2, "ok", 60))
+            event = store.append_event(1, "chat", "a")
+            for _ in range(3):
+                store.append_memory("a", event, 0.75, "important", ["dialogue"])
+            store.append_memory("a", event, 0.1, "promise", ["unresolved"])
+            store.append_memory("a", event, 0.1, "ordinary", ["chat"])
+            store.append_memory("b", event, 0.1, "ordinary", ["chat"])
+            self.assertEqual(store.compact_memories(max_active=2), {"archived_count": 1, "remaining_count": 5})
+            self.assertEqual([m["archived"] for m in store.list_memories("a")], [False] * 4 + [True])
+            self.assertFalse(store.list_memories("b")[0]["archived"])
+
     def test_memory_growth_triggers_compaction_and_survives_restart(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "world.sqlite3"
